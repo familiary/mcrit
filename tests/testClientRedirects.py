@@ -9,7 +9,7 @@ import http.server
 import json
 import threading
 import unittest
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, cast
 
 from mcrit.client.McritClient import McritClient
 
@@ -32,18 +32,21 @@ class _RecordingServer(http.server.ThreadingHTTPServer):
 
 
 class _Recorder(http.server.BaseHTTPRequestHandler):
-    server: _RecordingServer
+    @property
+    def recording_server(self) -> _RecordingServer:
+        # BaseRequestHandler.server is a BaseServer that can be assigned, so a subclass may not narrow its type
+        return cast(_RecordingServer, self.server)
 
     def _answer(self):
         length = int(self.headers.get("Content-Length") or 0)
-        self.server.received.append({"path": self.path, "method": self.command, "headers": dict(self.headers), "body": self.rfile.read(length)})
+        self.recording_server.received.append({"path": self.path, "method": self.command, "headers": dict(self.headers), "body": self.rfile.read(length)})
         location = None
-        if self.server.redirect_to:
-            location = self.server.redirect_to + self.path
-        elif self.server.redirect_to_itself and not self.path.endswith("/again"):
-            location = self.server.url + self.path + "/again"
+        if self.recording_server.redirect_to:
+            location = self.recording_server.redirect_to + self.path
+        elif self.recording_server.redirect_to_itself and not self.path.endswith("/again"):
+            location = self.recording_server.url + self.path + "/again"
         if location:
-            self.send_response(self.server.redirect_status)
+            self.send_response(self.recording_server.redirect_status)
             self.send_header("Location", location)
             self.send_header("Content-Length", "0")
             self.end_headers()
