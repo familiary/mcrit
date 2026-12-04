@@ -142,7 +142,7 @@ class CompleteMinHashes(unittest.TestCase):
 
         worker.calculateMinHashes = crash_on_the_second_batch
         with self.assertRaises(RuntimeError):
-            worker.updateMinHashes(None, finish_samples=True)
+            worker.updateMinHashes(None)
         worker.calculateMinHashes = calculate
         self.assertTrue(any(f.minhash for f in self._functions(index, sample_id)))
         self.assertEqual([sample_id], self._stale(index))
@@ -156,7 +156,8 @@ class CompleteMinHashes(unittest.TestCase):
         """An overlapping run, or one before it, hashed everything without finishing anything."""
         index = self._index()
         sample_id = self._deferred(index)
-        self.assertGreater(index.getResultForJob(index.updateMinHashes(None, force_recalculation=True)), 0)
+        self.assertGreater(index.queue._worker._updateMinHashes(None), 0)
+        self.assertEqual([sample_id], self._pending(index))
         self.assertEqual(0, self._complete(index))
         self.assertEqual([], self._stale(index))
         self.assertTrue(all(not f.xcfg for f in self._functions(index, sample_id)))
@@ -181,7 +182,7 @@ class CompleteMinHashes(unittest.TestCase):
         other_id = self._deferred(index, AARCH64_REPORT)
         self._break_xcfg(index, self._unhashed_ids(index, sample_id)[0])
         with self.assertRaisesRegex(ValueError, "lacks blocks"):
-            index.queue._worker.updateMinHashes(None, finish_samples=True)
+            index.queue._worker.updateMinHashes(None)
         self.assertEqual([sample_id, other_id], self._pending(index))
         self.assertEqual([sample_id, other_id], self._stale(index))
         self.assertTrue(all(f.xcfg for f in self._functions(index, sample_id)))
@@ -286,13 +287,27 @@ class CompleteMinHashes(unittest.TestCase):
         self.assertLess(query_entry.sample_id, 0)
         self.assertEqual([sample_id], self._pending(index))
 
+    def test_the_job_over_the_whole_corpus_finishes_samples_and_one_over_ids_does_not(self):
+        """updateMinHashes(None) is the job a 1.16 server queues for GET /complete_minhashes, so
+        it finishes samples without a parameter of its own; a list of function ids never does."""
+        index = self._index()
+        listed_id = self._deferred(index)
+        function_ids = [f.function_id for f in self._functions(index, listed_id)]
+        self.assertGreater(index.getResultForJob(index.updateMinHashes(function_ids, force_recalculation=True)), 0)
+        self.assertEqual([], self._unhashed_ids(index, listed_id))
+        self.assertEqual([listed_id], self._pending(index))
+        self.assertEqual([listed_id], self._stale(index))
+        self.assertTrue(all(f.xcfg for f in self._functions(index, listed_id)))
+        other_id = self._deferred(index, AARCH64_REPORT)
+        self.assertGreater(index.getResultForJob(index.updateMinHashes(None, force_recalculation=True)), 0)
+        self.assertEqual([], self._pending(index))
+        self.assertEqual([], self._stale(index))
+        self.assertTrue(all(not f.xcfg for f in self._functions(index, listed_id)))
+        self.assertTrue(all(not f.xcfg for f in self._functions(index, other_id)))
+
     def test_the_other_callers_of_update_minhashes_are_unchanged(self):
         index = self._index()
         sample_id = self._deferred(index)
-        # plain updateMinHashes(None) hashes, records nothing and keeps the disassembly
-        self.assertGreater(index.getResultForJob(index.updateMinHashes(None, force_recalculation=True)), 0)
-        self.assertEqual([sample_id], self._stale(index))
-        self.assertTrue(all(f.xcfg for f in self._functions(index, sample_id)))
         # recalculateMinHashes records every sample itself and has never dropped disassembly
         index.getResultForJob(index.recalculateMinHashes(force_recalculation=True))
         self.assertEqual([], self._stale(index))
@@ -310,7 +325,21 @@ class CompleteMinHashes(unittest.TestCase):
         index = MagicMock()
         index.updateMinHashes.return_value = "0123456789abcdef01234567"
         StatusResource(index).on_get_complete_minhashes(falcon.Request(falcon.testing.create_environ(path="/complete_minhashes")), falcon.Response())
-        index.updateMinHashes.assert_called_once_with(None, finish_samples=True, force_recalculation=True, username=None)
+        index.updateMinHashes.assert_called_once_with(None, force_recalculation=True, username=None)
+
+    def test_the_route_queues_the_job_a_1_16_server_queued(self):
+        """A worker of either version runs it, and MCRITweb and job retention see the same job."""
+        index = self._index()
+        resp = falcon.Response()
+        StatusResource(index).on_get_complete_minhashes(falcon.Request(falcon.testing.create_environ(path="/complete_minhashes")), resp)
+        assert resp.data is not None
+        job = index.queue.get_job(json.loads(resp.data)["data"])
+        self.assertEqual("updateMinHashes", job.payload["method"])
+        self.assertEqual({"0": None}, json.loads(job.payload["params"]))
+        self.assertEqual(json.dumps(["updateMinHashes", {"0": None}, {}], sort_keys=True), job.payload["descriptor"])
+        self.assertEqual({}, json.loads(job.payload["file_params"]))
+        self.assertEqual([None], job.arguments)
+        self.assertTrue(job.is_minhashing_job)
 
 
 @pytest.mark.mongo
