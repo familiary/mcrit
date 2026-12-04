@@ -261,6 +261,18 @@ class LocalQueueRemoteCallTest(TestCase):
         kept = {"getBandDfCutoffCoverage", "combineMatchesToCross", *Worker.QUERY_JOB_METHODS}
         self.assertEqual(set(), TRANSIENT_JOB_METHODS & kept)
 
+    def test_every_worker_job_is_either_transient_or_kept(self):
+        """An unknown method is kept, so a new maintenance job left off TRANSIENT_JOB_METHODS
+        is never expired and nothing says so: deleteOrphanedSampleBinaries was. Every @Remote
+        method is either listed there or kept for the report it produces."""
+        from mcrit.Worker import Worker
+
+        # the band DF coverage report carries no results_version, but is a report all the same
+        reports_without_version = {"getBandDfCutoffCoverage"}
+        remote = {name for name in dir(Worker) if getattr(getattr(Worker, name, None), "remote", False)}
+        unclassified = {name for name in remote - TRANSIENT_JOB_METHODS - reports_without_version if getattr(getattr(Worker, name), "results_version", None) is None}
+        self.assertEqual(set(), unclassified)
+
     def test_queue_factory_sets_retention(self):
         from mcrit.config.McritConfig import McritConfig
         from mcrit.queue.QueueFactory import QueueFactory
