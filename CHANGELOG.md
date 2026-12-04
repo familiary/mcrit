@@ -573,6 +573,11 @@ reasoning is still at hand, rather than reconstructing it from the commit log at
   empty composition: memory storage kept none for functions added with their MinHash, and kept
   the old one when a sample's MinHashes were deleted. The class-level default that hid the typo
   (marked "FIXME MongoDbStorage fails without this") is gone.
+- **Memory storage: substring search (`?`, `!?`) disagreed with MongoDB on values that are not
+  text (#293).** `!?` left out every entry whose field is missing or a number (`sample_id:!?0` found
+  nothing), where MongoDB's negated regex includes them all. `pichash:?…` and `timestamp:?…` never
+  matched, where MongoDB matches the hex digits and the text they are stored as, and a list such as
+  a family's `actors` never matched, where MongoDB matches it when one of its elements does.
 
 ## [1.16.0] - 2026-10-16
 
