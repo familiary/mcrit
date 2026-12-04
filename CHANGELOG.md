@@ -21,10 +21,10 @@ reasoning is still at hand, rather than reconstructing it from the commit log at
   iterated whatever `family_actors` held for a family, so an export carrying `"APT28"` instead of
   `["APT28"]` added the actors A, P, T, 2 and 8 to the target family; each is a valid name, so the
   check against the API's rule let them all through and nothing was logged. `FamilyEntry.fromDict`
-  took `list()` of the stored value the same way. A value that is not a list is now no actors: an
-  import drops it with a warning naming the family, and keeps the target's own actors. Every
-  writer in mcrit stores a list, so only an export edited by hand or written elsewhere was
-  affected; families already imported that way keep the single-character actors until edited.
+  took `list()` of the stored value the same way. `FamilyEntry.fromDict` reads a stored `actors`
+  value that is not a list as no actors; an export carrying one is refused (#266). Every writer in
+  mcrit stores a list, so only an export edited by hand or written elsewhere was affected;
+  families already imported that way keep the single-character actors until edited.
 
 ## [1.16.0] - 2026-10-16
 
