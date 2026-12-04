@@ -12,6 +12,7 @@ TRANSIENT_JOB_METHODS = frozenset(
         "addBinarySample",
         "deleteFamily",
         "deleteOrphanedQueueFiles",
+        "deleteOrphanedSampleBinaries",
         "deleteSample",
         "doDbCleanup",
         "modifyFamily",
