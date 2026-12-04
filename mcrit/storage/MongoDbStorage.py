@@ -2212,7 +2212,7 @@ class MongoDbStorage(StorageInterface):
             self._getDb().functions.bulk_write(label_updates, ordered=False)
             self._bumpOtherLabelsVersion()
 
-    def addSmdaReport(self, smda_report: "SmdaReport", isQuery=False) -> Optional["SampleEntry"]:
+    def addSmdaReport(self, smda_report: "SmdaReport", isQuery=False, sha256_verified=False) -> Optional["SampleEntry"]:
         assert smda_report.sha256 is not None
         sample_entry = None
         if isQuery:
@@ -2233,7 +2233,7 @@ class MongoDbStorage(StorageInterface):
         else:
             if not self.getSampleBySha256(smda_report.sha256):
                 family_id = self.addFamily(smda_report.family or "")
-                sample_entry = SampleEntry(smda_report, sample_id=self._useCounter("samples"), family_id=family_id)
+                sample_entry = SampleEntry(smda_report, sample_id=self._useCounter("samples"), family_id=family_id, sha256_verified=sha256_verified)
                 # its hashes are computed right here, by the running smda and picblocks
                 self._dbInsert("samples", {**sample_entry.toDict(), "pichash_smda_version": SmdaConfig().VERSION, "picblockhash_version": PICBLOCKS_VERSION})
                 function_ids = []
@@ -2271,6 +2271,8 @@ class MongoDbStorage(StorageInterface):
         if not self.getSampleBySha256(sample_entry.sha256):
             sample_id = self._useCounter("samples")
             sample_entry.sample_id = sample_id
+            # whatever the export says: this instance has never seen the sample's bytes (#270)
+            sample_entry.sha256_verified = False
             self._dbInsert("samples", sample_entry.toDict())
             # the caller learns of the sample only once this returns, so one that fails after the
             # insert - a family counter that overflows, say - is removed here, or it would stay. Its
