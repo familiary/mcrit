@@ -1048,6 +1048,13 @@ reasoning is still at hand, rather than reconstructing it from the commit log at
   An instance that has kept binaries and deleted samples can run it once with `dry_run=true` to see
   whether anything was left. The in-memory storage answers the same, with no chunks.
 
+### Fixed
+
+- Queue statistics on the in-memory backend accept the server's `refresh` keyword,
+  so `GET /jobs/stats` works with LocalQueue as well as MongoQueue.
+- Integration CI uses MongoDB 7.0 to avoid MongoDB 8.0's Linux 6.19+ startup refusal
+  (SERVER-121912), and raises the file limit for the suite's WiredTiger collections.
+
 ## [1.16.0] - 2026-10-16
 
 **Minor release: bounded search and listing, the SMDA report rebuilt from storage, and correct
