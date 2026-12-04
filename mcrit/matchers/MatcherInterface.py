@@ -1053,14 +1053,14 @@ class MatcherInterface:
         return matches_per_sample
 
     def fellBackUnforeseen(self) -> bool:
-        """Whether the result depends on state its arguments do not name, so it must not be cached.
+        """Whether a knob could not be applied although the job's arguments did not say it would not be.
 
-        A knob that could not be applied although the job's arguments did not say it would not be
-        (#217), or skip counts left unmeasured because the band df index was incomplete when the job
-        ran (#201): once the index is rebuilt, the same request should be counted, not served this.
+        Such a result must not be cached (#217). Skip counts left unmeasured because the band df
+        index was incomplete are not such a case (#201): the matches are the same as with the
+        index, only the counts are missing, and the report says so (`band_df_skips_measured`
+        false). Not caching them would recompute every matching request with a cutoff until
+        `rebuild_band_df_index` runs; `force_recalculation` recounts once it has.
         """
-        if self._band_df_skips.unmeasured_reason == "band_df_index_incomplete":
-            return True
         return self._shortlist_fallback is not None and self._shortlist_unavailable is None
 
     def _getCandidateGenerationInfo(self) -> Optional[Dict[str, Any]]:

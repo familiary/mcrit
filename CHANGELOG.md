@@ -27,14 +27,17 @@ reasoning is still at hand, rather than reconstructing it from the commit log at
   to bite shows on the queries it bites instead of recall eroding without a trace, and it is the
   data that decides whether WAND/MaxScore is worth building. On MongoDB the skipped hashes come from
   the `(band_hash, df)` index entries inside the band lookup's own aggregation (no band document
-  read, no extra round trip), which repeats the lookup's index seeks: on a synthetic 20-band corpus
-  the band lookup went from 0.137 s to 0.172 s per 1,000 query functions, under 2 µs per lookup. The
-  new setting `STORAGE_BAND_DF_COUNT_SKIPS` (default `True`) turns that off. Switched off, without a
+  read, no extra round trip), which repeats the lookup's index seeks. A cutoff of 0, the default,
+  adds no `$unionWith` and costs practically nothing. With a cutoff, the measured minimum on a
+  synthetic 20-band corpus was about +35 ms per 1,000 query functions (0.137 s to 0.172 s for the
+  band lookup), within the run-to-run noise of the measurement. The new setting
+  `STORAGE_BAND_DF_COUNT_SKIPS` (default `True`) turns the count off. Switched off, without a
   trusted df, or with a storage class that predates the count, `band_df_skips_measured` is `false`
-  with the reason and the skip counts are `null`; a result left unmeasured by an incomplete df index
-  is not cached. Matches are unchanged and `RESULTS_VERSION` is not bumped: a report cached before
-  this has no `candidate_generation` key, which reads as "not measured", and comparing a query over
-  time needs `force_recalculation`.
+  with the reason and the skip counts are `null`. Such a result is cached like any other, as its
+  matches are unaffected; after `rebuild_band_df_index`, `force_recalculation` counts it. Matches
+  are unchanged and `RESULTS_VERSION` is not bumped: a report cached before this has no
+  `candidate_generation` key, which reads as "not measured", and comparing a query over time needs
+  `force_recalculation`.
 
 ## [1.16.0] - 2026-10-16
 

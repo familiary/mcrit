@@ -289,19 +289,21 @@ Read the shares, and compare them for the same query over time: some code is com
 skipping its bands is right, but a rising `band_lookups_skipped / band_lookups`, or more query
 functions cut off, is the cutoff starting to bite - re-measure recall then, as above. A repeated
 request is answered from the cached job, counts included, so comparing over time needs
-`force_recalculation`. A result whose counts went unmeasured because the df index was incomplete is
-never cached, so it is recounted once the index is rebuilt. Until `rebuild_band_df_index` completes,
-that means every repeated matching request with a cutoff is computed again rather than served from
-the cache - and on the slower `$size` lookup the band lookup falls back to without the df index.
+`force_recalculation`. That includes a result whose counts went unmeasured because the df index was
+incomplete: its matches are the same as with the index, so it is cached like any other, and after
+`rebuild_band_df_index` a request with `force_recalculation` counts it.
 
 On MongoDB the cutoff is applied server-side and a skipped hash is never returned, so the lookup
 cannot tell it from one the corpus lacks. The band lookup's aggregation therefore asks for the
 skipped hashes as well, in a `$unionWith` answered from the `(band_hash, df)` index entries alone:
 no skipped posting list is read and there is no extra round trip, but the lookup's index seeks are
-repeated. Measured on a synthetic 20-band corpus (MongoDB 7.0, 1,000 query functions, 20,000
-lookups, 990 of them skipped), the band lookup took 0.137 s at best without the count and 0.172 s
-with it: about 35 ms per 1,000 query functions, under 2 µs per (function, band) pair, or a few
-percent of a whole query. MemoryStorage counts for free.
+repeated. With a cutoff of 0, the default, there is nothing to skip, no `$unionWith` is added and
+the count costs practically nothing. With a cutoff, on a synthetic 20-band corpus (MongoDB 7.0,
+1,000 query functions, 20,000 lookups, 990 of them skipped), the band lookup took 0.137 s at best
+without the count and 0.172 s with it: a minimum difference of about +35 ms per 1,000 query
+functions. That is within the run-to-run noise of the measurement: with the count switched off,
+which runs the same lookup as before, the median came out 22 ms below the unchanged code's. What
+share of a whole query it is was not measured. MemoryStorage counts for free.
 
 `STORAGE_BAND_DF_COUNT_SKIPS` (default `True`) turns the count off: no `$unionWith`, the same
 lookup as before (0.141 s on that corpus), and reports say `band_df_skips_measured: false` with

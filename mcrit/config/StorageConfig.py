@@ -129,8 +129,9 @@ class StorageConfig(ConfigInterface):
     #
     # MemoryStorage counts for free. MongoDB never returns a skipped hash, so the band lookup asks
     # for them in the same aggregation, from the (band_hash, df) index entries alone (no band
-    # document is read). That repeats the lookup's index seeks: about 2 us per (query function,
-    # band) pair, measured as ~35 ms per 1,000 query functions on a synthetic 20-band corpus.
+    # document is read). That repeats the lookup's index seeks. With a cutoff of 0 there is no
+    # such probe and nothing to pay; with one, the measured minimum was about +35 ms per 1,000
+    # query functions on a synthetic 20-band corpus, within the run-to-run noise (docs/TUNING.md).
     # False drops that probe; reports then say band_df_skips_measured: false, reason "disabled".
     STORAGE_BAND_DF_COUNT_SKIPS: bool = True
     # Cap on how many function ids one band document may hold, splitting a posting list across
