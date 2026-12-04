@@ -15,6 +15,65 @@ reasoning is still at hand, rather than reconstructing it from the commit log at
 
 ## [Unreleased]
 
+### Security
+
+- **A cross compare takes every sample it names once, and at most 1,000 of them.** With
+  `sample_group_only=true` each child job held the functions and disassembly of every other sample
+  named at once, a repeated id once per repetition: naming a sample of 1,000 functions 40 times in a
+  103-byte path made one child hold 41,000 function entries for +495 MiB. Repeated ids are now
+  dropped before the child jobs are made, and a vs-group child reads the other samples one at a time
+  without their disassembly, keeping their function ids and the functions sharing a PicHash with its
+  own. Reports are unchanged. The id list was bounded only by the length of a URL; more than 1,000
+  distinct samples (`MAX_CROSS_COMPARE_SAMPLES` in `mcrit.index.MinHashIndex`) now answer 400.
+
+- **The plain `mcrit worker` stops a matching or unique-blocks job after `QUEUE_WORKER_JOB_TIMEOUT`
+  seconds** (default 3600, `0` for no limit). Its heartbeat kept a job claimed however long it ran,
+  so a job a request can make long held the worker as long. The matching jobs (sample, vs, vs-group,
+  cross, query) and unique blocks now fail after the limit and are retried like any failing job, up
+  to `QUEUE_MAX_ATTEMPTS` times, as a `spawningworker` job process is after
+  `QUEUE_SPAWNINGWORKER_CHILDREN_TIMEOUT`. They only read the index. Binary submission and the
+  minhash updates are not timed, as an interruption between storing a function's minhash and its band
+  postings would leave it out of fuzzy matching with nothing to repair it, and neither is corpus
+  maintenance (`rebuild*`, `recalculate*`, `repair*`, `doDbCleanup`, deletions, modifications), which
+  takes as long as the corpus is large. Needs `SIGALRM` (POSIX) and the worker in the main thread;
+  otherwise it warns and runs unbounded.
+
+- **A unique-blocks request with a large `covers_required` no longer holds a worker for hours.**
+  When `covers_required` is more than the blocks can reach, the greedy cover selects every unique
+  block, rescanning and resorting all of them, with a list lookup against those already selected,
+  for each one: cubic in the number of blocks. `GET
+  /uniqueblocks/samples/{id}?covers_required=1000000000` for 2,000 unique blocks took 33 s against
+  0.07 s at the default 10. The cover now keeps its candidates in a heap and re-scores only the one
+  on top; it selects the same blocks in the same order, so results and `RESULTS_VERSION` are
+  unchanged.
+
+- **A full band posting list no longer drops whole samples from the index.** Without
+  `STORAGE_BAND_BUCKET_SIZE` a band hash is one document, which MongoDB refuses to grow past 16 MiB
+  (about 1.35 million function ids). Copies of one function share all their band hashes, so a
+  function submitted over and over fills them. Each later sample holding that function then failed
+  its minhash job at the first full band with every band after it left unwritten, and the job's
+  retry found the minhashes stored and stamped the sample as indexed. The refused postings are now
+  left out, with an entry in the `error` collection and a warning naming the band and the hash, and
+  the rest of the sample is indexed. A function holding a full hash is still not found through that
+  band; `STORAGE_BAND_BUCKET_SIZE` lifts the cap (docs/TUNING.md). Main already has the bucketing,
+  off by default, so the default is unchanged.
+
+- **`STORAGE_MAX_EXPORT_SIZE` bounds what an export holds.** The cap counted the JSON size of each
+  sample's function entries, while `GET /export` held them as Python objects, loaded a sample's
+  functions all at once, left family names and actors uncounted, and for `compress=true` counted
+  only the compressed text: an uncompressed export held about 11 times the bytes it counted (346 MiB against 32.3 MB on 360 samples), and `GET /export/{ids}` answered
+  500 past the cap. Both routes now read a sample's functions 1,000 at a time
+  (`getFunctionsBySampleIdInBatches`), keep only the entries' JSON text, count all of it before
+  keeping it and send it as it is. Past the cap both routes answer `{"status": "failed"}`. The
+  response is the same JSON; `MinHashIndex.getExportData()` still returns Python objects,
+  `getExportJson()` the text.
+
+- **A cross compare of about a thousand samples that share no code failed in its last step.**
+  `MatcherCross` ordered the clustering tree with one recursive call per tree level, and samples
+  that share no code cluster into a chain as deep as there are samples, so `combineMatchesToCross`
+  raised `RecursionError` at Python's default limit, leaving the result `null`. The tree is now
+  walked with an explicit stack in the same order, so every cross compare that finished before
+  yields the same result.
 ### Fixed
 
 - **`POST /import` answers 400 for an export it refuses, and stores nothing of it (#266).** An
@@ -324,6 +383,75 @@ reasoning is still at hand, rather than reconstructing it from the commit log at
   raised `RecursionError` at Python's default limit, leaving the result `null`. The tree is now
   walked with an explicit stack in the same order, so every cross compare that finished before
   yields the same result.
+
+### Added
+
+- **Four opt-in options for the unique-blocks cover** ([#283]), the other directions the issue
+  proposes, so they can be evaluated against the current cover before any of them becomes a default.
+  All are off by default and leave the cover unchanged unless given. `gentle_length_score` lets
+  blocks past 11 instructions lose length score as 11 / length rather than 1 / (length - 10): a
+  12-instruction block's length score is about 92 instead of 50, so it no longer ranks below a
+  4-instruction block (57). `max_blocks_per_function` caps how many blocks one function of one
+  sample adds to the cover. `demote_generic_blocks` ranks function exits (a block ending in a return
+  that only restores registers and the stack, calls, checks the stack cookie or sets the return
+  value to zero, -1, a flag, a register, a small constant or a local) and blocks that are at least
+  half wildcards behind every other block reaching as many samples; the heuristic is Intel-centric.
+  `exclude_picblockhashes` is a negative set, for siblings that are not in the index: it goes in the
+  body of a POST to either `/uniqueblocks` route, the job stores it as a file rather than in its
+  arguments, and `mcrit.storage.UniqueBlocksResult.picBlockHashesOfReport` computes it from an SMDA
+  report locally. The first three are query parameters on both routes, all four are arguments of
+  `McritClient.requestUniqueBlocksForSamples` and `requestUniqueBlocksForFamily`, and the result's
+  statistics always echo the first three, even when off, and count the blocks the negative set
+  removed. Over the REST API and `McritClient`, an empty negative set and a cap of 0 make the same
+  job as leaving them out. `UniqueBlocksResult.generateBlockCover` takes the cap and the demotion
+  from those statistics, so given the job's `covers_required` and no size filters, the rule MCRITweb
+  renders is the one the job picked.
+
+### Changed
+
+- **`UniqueBlocksResult.generateBlockCover` no longer rescans every block after each pick**
+  ([#283]). It now uses the same cover as `Worker.getUniqueBlocks`, which keeps the blocks in a heap
+  by how many samples each reached when last checked, a count that only shrinks, and rechecks only
+  the block on top until its count is current. It picks the same cover, faster the more blocks it
+  picks: with `covers_required=10`, 20,000 blocks over 50 samples take about 0.1 s instead of 2 s
+  when each reaches 1 to 3 of them, and 0.06 s instead of 0.4 s when they reach up to all 50.
+
+### Fixed
+
+- **The unique-blocks cover broke score ties by dict order** ([#283]). A block's score is 80% the
+  samples it covers and 20% its length, and with one input sample every unique block of 7 to 11
+  instructions scores exactly 100.0. Among those the cover took whichever the storage happened to
+  return last. Ties are now broken by how many hex digits of the block's YARA string are fixed,
+  wildcards not counted, and then by the lowest picblockhash, in both `Worker.getUniqueBlocks` and
+  `UniqueBlocksResult.generateBlockCover`. The same input now always gives the same cover. Scores,
+  the length scoring and every default are unchanged. This prefers longer fixed patterns, not
+  necessarily more distinctive ones: whether it makes rules better, and whether any of the issue's
+  other directions, opt-in above, should become a default, still need the evaluation the issue
+  proposes. `RESULTS_VERSION` is now 3, and since every report job is keyed on it, cached match and
+  unique-blocks reports alike are recomputed once on their next request.
+- **On MongoDB, a unique block found in several functions was represented by whichever one the
+  query answered first** ([#283]). It now takes the lowest `function_id`, as memory storage did, so
+  its function, sample and offset, and with `max_blocks_per_function` the cover, no longer depend
+  on document order.
+- **A unique-blocks job for samples listed its first option as its family** ([#283]).
+  `Job.family_id` read the job's second argument, which for a samples request is whichever option
+  came first, such as `covers_required`; it now reads `family_id` by name.
+- **`UniqueBlocksResult.generateBlockCover` stopped after one block for `required_per_sample=0`**
+  ([#283]). It now clamps it to 1, as `Worker.getUniqueBlocks` already did with `covers_required`,
+  and answers the same 1-of-1 cover as the job.
+- **A unique-blocks job's progress overshot 100% on MongoDB and stayed at 0% on memory storage.**
+  On MongoDB it jumped to 100% once the candidates were eliminated and could then read 200%, or
+  far more after the full scan that an instance without the picblockhash index falls back to; on
+  memory storage it stayed at 0% until the end. Each phase now fills a fixed share, so progress only
+  grows and ends at 100%. A terminated job used to be noticed only at the end, and on MongoDB also
+  during that scan and after the elimination. It is now also noticed at each phase boundary and
+  while the Worker builds the blocks' escaped byte strings. On MongoDB, storage also checks while it
+  collects, eliminates (with the index, once per 20,000 candidates) and scores the candidates, and
+  while it extracts their instructions.
+- **`McritClient.requestUniqueBlocksForSamples` and `requestUniqueBlocksForFamily` ignored
+  `raw_responses`** and answered the parsed job id; they now answer the `requests.Response`, as most
+  other request methods do. A caller that set `raw_responses` but took the job id from these two
+  methods' answers now has to read it from the response.
 
 ## [1.16.0] - 2026-10-16
 
@@ -1841,3 +1969,4 @@ date, the version, and what changed.
 [#57]: https://github.com/danielplohmann/mcrit/issues/57
 [#68]: https://github.com/danielplohmann/mcrit/issues/68
 [#95]: https://github.com/danielplohmann/mcrit/issues/95
+[#283]: https://github.com/danielplohmann/mcrit/issues/283
