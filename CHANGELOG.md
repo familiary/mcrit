@@ -80,21 +80,27 @@ reasoning is still at hand, rather than reconstructing it from the commit log at
   ensures its family's document after filing a sample, and the rollback looks for samples again
   after deleting the family, so a sample filed meanwhile keeps a family document; that family's
   counters can then miss it until `/recompute_family_stats` runs. When the document of the family a
-  writer looked up is gone and another id holds its name by then, `addSmdaReport`, `modifySample`
-  and imports file the sample under that family instead. `num_families_imported` counts the families
-  the import created, where it counted every family with a higher id than any before it, another
-  writer's included. On MongoDB, `family_name` gets a unique index and a family is added by an
-  upsert, which the index makes atomic, so two writers adding one name no longer both create it. A
-  database that holds a name twice already cannot get the index: it logs an error at startup naming
-  the duplicates and merges nothing; two writers upserting the same new name at the same moment can
-  still both insert it there, until the duplicates are merged or renamed and the next start creates
-  the index. `/recompute_family_stats` no longer re-creates a missing family document under a name
-  another family carries: it files that id's samples and functions under the family of the name and
-  reports them as `num_families_merged`, not as created. The import still fails with the error that
-  failed it (500), and an error while rolling back is logged. `StorageInterface.ensureFamily(name)`
-  answers the family id and whether the call created it; its default looks the name up and calls
-  `addFamily`, which a backend shared by several writers has to override to decide atomically, as
-  both built-in ones do. Backends implement `discardImportedFamily` too.
+  writer looked up is gone and another id holds its name by then, `addSmdaReport`, `modifySample`,
+  the rename in `modifyFamily` and imports file the sample under that family instead.
+  `num_families_imported` counts only the families the import created, where it counted every family
+  with a higher id than any before it, another writer's included. On MongoDB, `family_name` gets a
+  unique index and a family is added by an upsert, which the index makes atomic, so two writers
+  adding one name no longer both create it. A database that holds a name twice already cannot get
+  the index: it logs an error at startup naming the duplicates and merges nothing; two writers
+  upserting the same new name at the same moment can still both insert it there, until the
+  duplicates are merged or renamed and the next start creates the index. A start whose build of the
+  index another starting process aborted tries it once more, and logs a warning rather than that
+  error if it still fails with no name held twice. `/recompute_family_stats` no longer re-creates a
+  missing family document under a name another family carries: it files that id's samples and
+  functions under the family of the name and reports them as `num_families_merged`, not as created.
+  The import still fails with the error that failed it (500), and an error while rolling back is
+  logged. If the server process dies during an import (killed for memory, restarted), nothing rolls
+  back, as before: the samples stored so far keep their functions but have no band entries, and a
+  re-import skips them as present, so delete those samples and import the export again.
+  `StorageInterface.ensureFamily(name)` answers the family id and whether the call created it; its
+  default looks the name up and calls `addFamily`, which a backend shared by several writers has to
+  override to decide atomically, as both built-in ones do. Backends implement
+  `discardImportedFamily` too.
 
 - **`POST /import` refuses with 400 what MongoDB cannot store, and caps decompression per import
   (#300, #304).** An integer beyond signed 64 bit in a sample or function entry (`binary_size`,

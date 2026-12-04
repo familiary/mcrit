@@ -437,26 +437,35 @@ class MongoDbStorage(StorageInterface):
         names are logged as an error and nothing is merged. ensureFamily works the same there, but two
         writers upserting one new name at the same moment can then both insert it."""
         families = self._getDb()["families"]
-        indexes = families.index_information()
-        duplicates = []
-        if not indexes.get("family_name_1", {}).get("unique"):
+        # older instances created it without the constraint. A concurrent start may replace it too,
+        # and its drop_index can abort this build, so the build is tried a second time; a name added
+        # twice meanwhile fails it as well: judged by what is there after
+        for _ in range(2):
+            indexes = families.index_information()
+            if indexes.get("family_name_1", {}).get("unique"):
+                return
             duplicates = self._findDuplicateFamilyNames()
-            if not duplicates:
-                # older instances created it without the constraint. A concurrent start may replace it
-                # too, and a name added twice meanwhile fails the build: judged by what is there after
-                if "family_name_1" in indexes:
-                    with contextlib.suppress(OperationFailure):
-                        families.drop_index("family_name_1")
+            if duplicates:
+                break
+            if "family_name_1" in indexes:
                 with contextlib.suppress(OperationFailure):
-                    families.create_index("family_name", unique=True)
-                indexes = families.index_information()
-        if not indexes.get("family_name_1", {}).get("unique"):
-            if "family_name_1" not in indexes:
-                families.create_index("family_name")
+                    families.drop_index("family_name_1")
+            with contextlib.suppress(OperationFailure):
+                families.create_index("family_name", unique=True)
+        else:
+            indexes = families.index_information()
+            if indexes.get("family_name_1", {}).get("unique"):
+                return
+            duplicates = self._findDuplicateFamilyNames()
+        if "family_name_1" not in indexes:
+            families.create_index("family_name")
+        if duplicates:
             LOGGER.error(
                 "Family names are not unique, so adding a family cannot check atomically whether it exists. Merge or rename the families named %s.",
-                duplicates or self._findDuplicateFamilyNames(),
+                duplicates,
             )
+        else:
+            LOGGER.warning("Family names could not be indexed as unique, another process starting may have been building the index. The next start tries again.")
 
     def _findDuplicateFamilyNames(self) -> List[str]:
         pipeline = [{"$group": {"_id": "$family_name", "count": {"$sum": 1}}}, {"$match": {"count": {"$gt": 1}}}, {"$sort": {"_id": 1}}]
@@ -1192,16 +1201,20 @@ class MongoDbStorage(StorageInterface):
             old_family_info = self.getFamily(family_id)
             family_name = update_information["family_name"]
             new_family_id = self.addFamily(family_name)
-            new_family_info = self.getFamily(new_family_id)
-            assert old_family_info is not None and new_family_info is not None
-            new_num_samples = new_family_info.num_samples + old_family_info.num_samples
-            new_num_functions = new_family_info.num_functions + old_family_info.num_functions
-            new_num_lib_samples = new_family_info.num_library_samples + old_family_info.num_library_samples
+            assert old_family_info is not None
             # update family_entry
             if family_id == 0:
                 self._getDb().families.update_one({"family_id": 0}, {"$set": {"num_samples": 0, "num_functions": 0, "num_library_samples": 0}})
             else:
                 self._getDb().families.delete_one({"family_id": family_id})
+            # update sample_entry and function_entries with new family information
+            self._getDb().samples.update_many({"family_id": family_id}, {"$set": {"family_id": new_family_id, "family": family_name}})
+            self._getDb().functions.update_many({"family_id": family_id}, {"$set": {"family_id": new_family_id}})
+            # a failing import may have removed the family addFamily answered while it held no sample
+            # (#299): ensured once the samples are filed, as every writer does, and counted onto after
+            new_family_id = self._ensureFamilyDocument(new_family_id, family_name)
+            new_family_info = self.getFamily(new_family_id)
+            assert new_family_info is not None
             # the attribution moves with the samples: a rename onto an existing family merges
             # both actor lists (a review of #57 caught the rename dropping them), up to MAX_ACTORS
             # as an import does - uncapped, renaming many families into one grew it without bound
@@ -1210,13 +1223,12 @@ class MongoDbStorage(StorageInterface):
                 LOGGER.warning(
                     "Family %d would be attributed to more than %d actors, dropping %d actors of merged family %d.", new_family_id, FamilyEntry.MAX_ACTORS, num_dropped, family_id
                 )
-            self._getDb().families.update_one(
-                {"family_id": new_family_id},
-                {"$set": {"num_samples": new_num_samples, "num_functions": new_num_functions, "num_library_samples": new_num_lib_samples, "actors": merged_actors}},
-            )
-            # update sample_entry and function_entries with new family information
-            self._getDb().samples.update_many({"family_id": family_id}, {"$set": {"family_id": new_family_id, "family": family_name}})
-            self._getDb().functions.update_many({"family_id": family_id}, {"$set": {"family_id": new_family_id}})
+            family_increments = {
+                "num_samples": old_family_info.num_samples,
+                "num_functions": old_family_info.num_functions,
+                "num_library_samples": old_family_info.num_library_samples,
+            }
+            self._getDb().families.update_one({"family_id": new_family_id}, {"$inc": family_increments, "$set": {"actors": merged_actors}})
             self._updateDbState()
         return True
 

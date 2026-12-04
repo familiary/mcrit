@@ -70,13 +70,17 @@ class StatusResource:
             return
         try:
             body = req.stream.read()
+            # what the export's content may inflate to is bounded by the size of the body (#300)
+            import_size = len(body)
             try:
                 import_data = json.loads(body)
             except (ValueError, RecursionError) as error:
                 # JSONDecodeError and UnicodeDecodeError are ValueErrors; a RecursionError is JSON nested too deeply
                 raise ImportRejected(f"body is no JSON export ({type(error).__name__}: {error})") from error
-            # what the export's content may inflate to is bounded by the size of the body (#300)
-            import_report = self.index.addImportData(import_data, import_size=len(body))
+            # only the parsed export is needed from here on; holding the body too would add its size
+            # to the import's peak memory for as long as the import runs
+            del body
+            import_report = self.index.addImportData(import_data, import_size=import_size)
         except ImportRejected as error:
             # a body that is no JSON, or an export of another version or configuration, or one that
             # cannot be read; any other error of an import, a failed insert say, is the server's

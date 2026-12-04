@@ -3,6 +3,7 @@ import io
 import json
 import logging
 import os
+import sys
 import unittest
 import zipfile
 from unittest.mock import patch
@@ -258,6 +259,48 @@ class ImportDecompressionTestSuite(unittest.TestCase):
             with self.subTest(body=body):
                 response = self._post_import(MinHashIndex(config), body)
                 self.assertEqual(falcon.HTTP_400, response.status)
+
+    def testBodyIsReleasedBeforeTheImport(self):
+        # on_post_import kept the raw body as a local until addImportData returned, which added the
+        # size of the body to the peak memory of the whole import, on top of the parsed export
+        class OnceStream:
+            """hands out the body once and keeps no reference to it, as a WSGI input does"""
+
+            def __init__(self, body):
+                self.body = body
+                self.read_id = None
+
+            def read(self, *args):
+                body, self.body = self.body, b""
+                self.read_id = id(body)
+                return body
+
+        body = json.dumps(self._export()).encode()
+        body_size = len(body)
+        stream = OnceStream(body)
+        del body
+        environ = falcon.testing.create_environ(path="/import", method="POST", headers={"Content-Length": str(body_size)})
+        environ["wsgi.input"] = stream
+        index = MinHashIndex(config)
+        add_import_data = index.addImportData
+        holders = []
+
+        def checked_add_import_data(export_data, import_size=None):
+            frame = sys._getframe(1)
+            while frame is not None:
+                holders.extend(
+                    f"{frame.f_code.co_name}.{name}" for name, value in frame.f_locals.items() if type(value) is bytes and id(value) == stream.read_id and len(value) == body_size
+                )
+                frame = frame.f_back
+            return add_import_data(export_data, import_size=import_size)
+
+        response = falcon.Response()
+        with patch.object(index, "addImportData", side_effect=checked_add_import_data):
+            StatusResource(index).on_post_import(falcon.Request(environ), response)
+        self.assertEqual(falcon.HTTP_200, response.status)
+        assert response.data is not None
+        self.assertEqual(1, json.loads(response.data)["data"]["num_samples_imported"])
+        self.assertEqual([], holders)
 
 
 if __name__ == "__main__":

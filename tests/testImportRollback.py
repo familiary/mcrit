@@ -18,7 +18,7 @@ import pymongo
 import pytest
 from bson import ObjectId
 from pymongo.collection import Collection
-from pymongo.errors import DuplicateKeyError
+from pymongo.errors import DuplicateKeyError, OperationFailure
 from smda.common.SmdaReport import SmdaReport
 
 from mcrit.config.McritConfig import McritConfig
@@ -510,6 +510,34 @@ class MongoImportRollbackTest(MemoryImportRollbackTest):
         assert family is not None
         self.assertEqual(("win.moved", 1, 10), (family.family_name, family.num_samples, family.num_functions))
 
+    def testRenameRestoresTheFamilyAFailedImportRemovedBeforeItMoved(self):
+        # the rename path of modifyFamily filed the samples under the family addFamily answered,
+        # without ensuring its document: a failed import's rollback removing it in between left them
+        # without one until /recompute_family_stats
+        storage = self.storage
+        sample_entry = storage.addSmdaReport(load_report(family="win.renamed_from", sha256="ab" * 32))
+        assert sample_entry is not None
+        # the second rename is onto a family the failed import had created
+        storage.ensureFamily("win.renamed_onto")
+        add_family = storage.addFamily
+
+        def removed_after_the_lookup(family_name):
+            family_id = add_family(family_name)
+            storage._getDb().families.delete_one({"family_id": family_id})
+            return family_id
+
+        for family_name in ("win.renamed_to", "win.renamed_onto"):
+            with self.subTest(family_name=family_name):
+                old_family_id = storage.getSampleById(sample_entry.sample_id).family_id
+                with patch.object(storage, "addFamily", side_effect=removed_after_the_lookup):
+                    self.assertTrue(storage.modifyFamily(old_family_id, {"family_name": family_name}))
+                moved = storage.getSampleById(sample_entry.sample_id)
+                assert moved is not None
+                family = storage.getFamily(moved.family_id)
+                assert family is not None
+                self.assertEqual((family_name, 1, 10), (family.family_name, family.num_samples, family.num_functions))
+                self.assertIsNone(storage.getFamily(old_family_id))
+
     def testReportFailingToFileItsSampleCanBeSubmittedAgain(self):
         # a sample left without its functions would answer every resubmission that it exists already
         storage = self.storage
@@ -626,6 +654,31 @@ class MongoImportRollbackTest(MemoryImportRollbackTest):
         families.delete_one({"family_id": 999})
         storage = MongoDbStorage(self._config())
         storage._getDb()
+        self.assertTrue(families.index_information()["family_name_1"].get("unique"))
+
+    def testBuildAbortedByAnotherStartIsTriedAgain(self):
+        # another process's drop_index aborted this one's unique build: it saw no index, built one
+        # without the constraint and logged an ERROR naming no duplicates at all
+        families = self.storage._getDb().families
+        families.drop_index("family_name_1")
+        families.create_index("family_name")
+        create_index = Collection.create_index
+        aborted = []
+
+        def aborted_once(collection, keys, **kwargs):
+            if collection.name == "families" and kwargs.get("unique") and not aborted:
+                aborted.append(keys)
+                raise OperationFailure("index build aborted: index dropped", code=276)
+            return create_index(collection, keys, **kwargs)
+
+        logging.disable(logging.NOTSET)
+        try:
+            with patch.object(Collection, "create_index", autospec=True, side_effect=aborted_once):
+                with self.assertNoLogs("mcrit.storage.MongoDbStorage", level="WARNING"):
+                    MongoDbStorage(self._config())._getDb()
+        finally:
+            logging.disable(logging.CRITICAL)
+        self.assertEqual(["family_name"], aborted)
         self.assertTrue(families.index_information()["family_name_1"].get("unique"))
 
     def testBlockHashIndexIsUpdatedPerSampleInOnePass(self):
