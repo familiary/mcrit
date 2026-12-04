@@ -89,8 +89,7 @@ jobs:
       TEST_MONGODB: 127.0.0.1:27017
     services:
       mongo:
-        # MongoDB 8.0 refuses Linux 6.19+ (SERVER-121912), now used by hosted runners.
-        image: mongo:7.0
+        image: mongo:8.0
         ports:
           - 27017:27017
         options: >-
