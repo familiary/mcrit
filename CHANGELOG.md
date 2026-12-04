@@ -15,6 +15,247 @@ reasoning is still at hand, rather than reconstructing it from the commit log at
 
 ## [Unreleased]
 
+### Added
+
+- **Four opt-in options for the unique-blocks cover** ([#283]), the other directions the issue
+  proposes, so they can be evaluated against the current cover before any of them becomes a default.
+  All are off by default and leave the cover unchanged unless given. `gentle_length_score` lets
+  blocks past 11 instructions lose length score as 11 / length rather than 1 / (length - 10): a
+  12-instruction block's length score is about 92 instead of 50, so it no longer ranks below a
+  4-instruction block (57). `max_blocks_per_function` caps how many blocks one function of one
+  sample adds to the cover. `demote_generic_blocks` ranks function exits (a block ending in a return
+  that only restores registers and the stack, calls, checks the stack cookie or sets the return
+  value to zero, -1, a flag, a register, a small constant or a local) and blocks that are at least
+  half wildcards behind every other block reaching as many samples; the heuristic is Intel-centric.
+  `exclude_picblockhashes` is a negative set, for siblings that are not in the index: it goes in the
+  body of a POST to either `/uniqueblocks` route, the job stores it as a file rather than in its
+  arguments, and `mcrit.storage.UniqueBlocksResult.picBlockHashesOfReport` computes it from an SMDA
+  report locally. The first three are query parameters on both routes, all four are arguments of
+  `McritClient.requestUniqueBlocksForSamples` and `requestUniqueBlocksForFamily`, and the result's
+  statistics always echo the first three, even when off, and count the blocks the negative set
+  removed. Over the REST API and `McritClient`, an empty negative set and a cap of 0 make the same
+  job as leaving them out. `UniqueBlocksResult.generateBlockCover` takes the cap and the demotion
+  from those statistics, so given the job's `covers_required` and no size filters, the rule MCRITweb
+  renders is the one the job picked.
+
+- **`docs/api_reference.md`, a REST API reference generated from the route table**, listing
+  every route with its methods, what it does and the `McritClient` method that calls it.
+  `python -m mcrit.server.api_reference` rewrites it (`--check` exits 1 when it is stale), every
+  responder now carries the docstring it is described by, and `tests/testApiReference.py` fails
+  when the committed file no longer matches the code, when a route is undocumented, or when a
+  public client method has no docstring or return annotation. Every public `McritClient` method
+  is now typed and documented with the route it calls ([#54]).
+
+- **`QUEUE_TRANSIENT_JOB_RETENTION_SECONDS` (default 0, off) expires finished ingestion and
+  maintenance jobs (#294).** With a positive value, the queue clean-up deletes such jobs that
+  finished longer ago than that, then their GridFS result and file parameters; a pass deletes at
+  most 1,000, oldest first. Matching, query, cross compare, unique-block and
+  `getBandDfCutoffCoverage` jobs, unknown methods, and failed or terminated jobs are never expired
+  by it. At the default nothing is deleted, as before. A deleted job costs about 7 ms, so a full
+  1,000-job pass takes about 7 s on a local mongod. Queue start creates an index on `payload.method`
+  and `finished_at` for the clean-up query, which takes a moment on a large queue. `finished_at` is
+  naive local time, so keep the retention well above any clock or time zone offset between hosts. A
+  deployment that ships its own config modules needs the setting added; without it the default
+  applies.
+
+- **Samples carry `sha256_verified`: whether MCRIT disassembled them itself from bytes of that
+  sha256 (#270, #297).** It is `true` for a sample indexed from a `POST /samples/binary` upload, and
+  `false` for one indexed from a submitted SMDA report (`POST /samples`, the IDA plugin) or brought
+  in by `POST /import` - whatever the export states, since this instance never saw the bytes.
+  Samples stored before this release have no value and read as `null`, as do query samples and
+  samples an older release imports from a newer export. The field is part of every sample listing,
+  `GET /samples/sha256/{sha256}`, search results, job results and exports. A binary upload whose
+  sha256 is already an unverified sample is still refused with 409, but the message now says the
+  sample was indexed from a report or an import rather than this binary, and the answer carries
+  `sample_id` and `sha256_verified`. A binary job that finds such a sample anyway (one that raced a
+  report submission) keeps the bytes under `STORAGE_KEEP_SUBMITTED_BINARIES` without marking the
+  sample verified, as its disassembly is still the report's. This is groundwork for checking or
+  replacing such samples against the real binary, which #270 leaves open.
+
+- **Every matching report says what candidate generation left out of it** ([#201], #303), under
+  `info.matching.candidate_generation`: how many (query function, band) lookups
+  `STORAGE_BAND_DF_CUTOFF` skipped of how many, the band hits not fetched for them, the query
+  functions that lost a band, those it cut off (fewer bands left than `band_matches_required`, so
+  only PicHash can still match them) and what the shortlist dropped. `degraded` is true only when
+  the cutoff cut a query function off; shortlist drops are by design and never set it. A degraded
+  job logs one INFO line. This is the per-query side of the coverage report: a fixed cutoff starting
+  to bite shows on the queries it bites instead of recall eroding without a trace, and it is the
+  data that decides whether WAND/MaxScore is worth building. On MongoDB the skipped hashes come from
+  the `(band_hash, df)` index entries inside the band lookup's own aggregation (no band document
+  read, no extra round trip), which repeats the lookup's index seeks. A cutoff of 0, the default,
+  adds no `$unionWith` and costs practically nothing. With a cutoff, the measured minimum on a
+  synthetic 20-band corpus was about +35 ms per 1,000 query functions (0.137 s to 0.172 s for the
+  band lookup), within the run-to-run noise of the measurement. The new setting
+  `STORAGE_BAND_DF_COUNT_SKIPS` (default `True`) turns the count off. Switched off, without a
+  trusted df, or with a storage class that predates the count, `band_df_skips_measured` is `false`
+  with the reason and the skip counts are `null`. Such a result is cached like any other, as its
+  matches are unaffected; after `rebuild_band_df_index`, `force_recalculation` counts it. Matches
+  are unchanged and `RESULTS_VERSION` is not bumped: a report cached before this has no
+  `candidate_generation` key, which reads as "not measured", and comparing a query over time needs
+  `force_recalculation`.
+
+- **`POST /jobs/{job_id}/rerun` and `McritClient.requestJobRerun(job_id)` queue a finished, failed
+  or terminated analysis again** from the payload its job stored, and answer the new job's id
+  ([familiary/mcritweb#55]). The new job has the old one's method and arguments, and its input
+  files: the binary or report of a query is not uploaded again but claimed in GridFS and linked to
+  the new job as well, so deleting either job keeps it for the other. Its descriptor is computed with
+  the results version the method declares now, it is never answered from the cache, and it is
+  recorded for the `username` that asked for the rerun. A client could not do this for every job: it
+  has no request for a query from a stored reference, none for `getMatchesForSampleVsGroup`, and its
+  unique-blocks requests take no `force_recalculation`, so a repeat got the cached job back. A cross
+  compare reruns each of the jobs it combined, those it was served from the cache included, so one
+  over n samples queues n + 1 jobs. Only the analyses can be rerun - the matches, queries, cross
+  compares and unique blocks, named in `MinHashIndex.RERUNNABLE_METHODS`, so a method added later is
+  not until it is listed there. A job of any other method, one still queued or running (for a cross
+  compare: any job it combined), and one whose input file is gone answer 409, and nothing is queued;
+  an unknown id answers 404. NOTE that the arguments are repeated as stored, matching knobs included
+  as they were resolved at submission ([#217]): a configuration changed since does not apply, and a
+  job that ran with `shortlist_unavailable` runs with it again. A query's rerun stores its query
+  sample anew, under a new id, and a binary query is disassembled again by the worker's smda.
+  In raw mode `requestJobRerun` answers the `requests.Response`, like `deleteJob`.
+
+- **`POST /delete_orphaned_sample_binaries` (`McritClient.deleteOrphanedSampleBinaries`) collects
+  the kept binaries no sample refers to any more** ([#80]). A process dying between deleting a
+  sample and releasing its binary, or while storing one, left files in the `sample_binaries` bucket
+  that nothing deleted, and a deleted sample's id left on a binary shared with another sample kept
+  that binary after the other was deleted too. The job deletes the binaries none of whose samples
+  exists, takes the ids of samples that are gone off the binaries that stay (and deletes one that
+  this leaves with none, its last sample having been deleted while it ran), and deletes chunks
+  without a file document once they are an hour old, since younger ones may be a store still
+  running. As with the queue's sweep, that assumes no store stalls for over an hour and the hosts'
+  clocks agree to within one: a writer paused that long, or one whose clock runs over an hour behind
+  the worker's, could lose chunks it is still writing. Its result counts each (`binaries`,
+  `stale_sample_ids`, `chunk_files`). `dry_run` works as for `POST /delete_orphaned_queue_files`: it
+  is required in the query string, and with `dry_run=true` nothing is changed. A sample submitted
+  while the job runs keeps its binary, because a sample is written before its binary and the job
+  reads the files before it looks up the samples they name. A submission of the same bytes racing
+  the job either keeps the file or stores a fresh copy, as it does against `deleteSample`, so a real
+  run can delete fewer than a dry run counted. A file in the bucket without `metadata.sample_ids` is
+  not one MCRIT wrote and is left alone. An id on a file is looked up whatever its numeric type, so
+  a sample whose `sample_id` an edit stored as `5.0` keeps its binary, and an id that is not a
+  number is kept as if its sample existed. This is a route of its own rather than part of the queue
+  sweep: the bucket belongs to the storage, and the queue may keep its GridFS in another database.
+  An instance that has kept binaries and deleted samples can run it once with `dry_run=true` to see
+  whether anything was left. The in-memory storage answers the same, with no chunks.
+
+### Changed
+
+- **`POST /samples/binary` refuses `is_dump`, `bitness` and `base_addr` values it used to misread.**
+  `is_dump=yes` was read as false, so a dump was disassembled as an unmapped file; `bitness=16`
+  became 32 and an unparsable `base_addr` became 0, each without a word. They are now answered with
+  400 and nothing is enqueued. `is_dump` takes `true`/`True`/`1` or `false`/`False`/`0`, `bitness`
+  32 or 64, `base_addr` a hexadecimal address from 0 to 2**64 - 1, and a blank value (`is_dump=`)
+  still means the parameter is absent. A `filename` longer than 255 characters, a `family` or
+  `version` longer than 64, or any of them with a control character (a newline, a tab, a NUL, an
+  escape sequence) or a line separator, is refused the same way; other characters, spaces and
+  non-ASCII included, are stored as given, as before. A client that sent such a value and got a
+  sample anyway now has to correct it.
+
+- **`UniqueBlocksResult.generateBlockCover` no longer rescans every block after each pick**
+  ([#283]). It now uses the same cover as `Worker.getUniqueBlocks`, which keeps the blocks in a heap
+  by how many samples each reached when last checked, a count that only shrinks, and rechecks only
+  the block on top until its count is current. It picks the same cover, faster the more blocks it
+  picks: with `covers_required=10`, 20,000 blocks over 50 samples take about 0.1 s instead of 2 s
+  when each reaches 1 to 3 of them, and 0.06 s instead of 0.4 s when they reach up to all 50.
+
+- **`GET /status?with_pichash=True` counts the distinct pichashes from the pichash count index**
+  while that index is complete, instead of a `$group` over the whole functions collection on every
+  call. Measured on a synthetic corpus of 2,000,000 functions with 569,898 distinct pichashes on a
+  local mongod 8.0, median of 5: 1.21 s before, 0.18 s after. The cost now follows the number of
+  distinct hashes, not the number of functions.
+  - Only count documents with `df > 0` are counted, so a hash a sample delete has decremented to 0
+    is not, also when the delete died before removing that document.
+  - An incomplete index, for instance after `recalculatePicHashes` until `rebuildPicHashCountIndex`
+    has run, falls back to the grouping as before.
+  - A function without a pichash is no longer counted as one more distinct hash by the grouping, so
+    the two answers agree. On a corpus where every function has a pichash nothing changes.
+
+- **Behaviour change: `McritClient(raw_responses=True)` now answers the `requests.Response` from
+  ten more methods** - `respawn`, `addBinarySample`, `modifyFamily`, `deleteFamily`,
+  `modifySample`, `deleteSample`, `getExportData`, `addImportData`,
+  `requestUniqueBlocksForSamples` and `requestUniqueBlocksForFamily` never checked the mode and
+  answered the parsed data, or `None` for a failed request. A caller in raw mode that relied on
+  that gets the response now, like from every other request method. `search_families`,
+  `search_samples` and `search_functions` are unchanged and still answer the parsed data in raw
+  mode; `getSamplesByFamilyId` and `awaitResult` do not work in raw mode. A test reads the
+  client's source and fails for a request method that ignores the mode ([#54]).
+
+- **`client submit --mode malpedia` skipped every dump (#280).** The filename pattern lacked the
+  underscore before `dump`, so only `_unpacked` files were collected, with no warning. It now takes
+  `_dump_0x...`, `_dump7_0x...` and `_dump10_0x...` names. Some dumps carry a label after the
+  address, such as `_dump7_0x00350000_loader` (9 of the 109 dumps among 281 samples of 29 families
+  downloaded from Malpedia for #283's evaluation), which `get_base_addr` did not read, so once
+  collected they would have been disassembled as files. In every submit mode, a Malpedia dump name
+  now gives its base address with a label after it; other filenames still need the address at their
+  end.
+
+- **`client submit --mode recursive` printed every file and submitted none (#281).** A leftover
+  `continue` after the progress line made the submission unreachable. Now that files are submitted,
+  a file directly in the given folder gets no family, where it would have been named after the
+  first folder of the working directory.
+
+- **`client submit` added an empty sample for a file SMDA found no functions in.** Dir mode already
+  skipped it; file, recursive and malpedia mode, and with them every mode run with `--worker`, which
+  submits each file in file mode, now skip it too, and all four say so.
+
+- **`client submit --mode recursive` ignored `--force_update`.** A file already in MCRIT is now
+  updated to the family and version its folders name, as dir mode updates it to `--family` and
+  `--version`. What no folder names, MCRIT keeps: the version of a file directly in a family folder,
+  and both for a file directly in the given folder.
+
+- **`client submit --smda` in file mode never found a report's sample in MCRIT.** It looked up the
+  sha256 of the `.smda` file instead of the one the report names, so a report of a known sample was
+  uploaded again and `--force_update` changed nothing. It now reads the report's sha256, as dir mode
+  does; dir mode with `--worker` runs each file in file mode and gets the same. Such a report is no
+  longer uploaded, so the function names in it are no longer added as labels to the known sample,
+  which dir mode without `--worker` never did either.
+
+- **`client submit --mode dir --smda` ignored `--force_update`.** It skipped a known report's
+  sample, with a warning when the report named another family or version. Dir and file mode now
+  update the sample to what the report would have been submitted as: the report's family and
+  version, unless `--family` or `--version` is given. What is empty there, MCRIT keeps.
+
+- **`client submit --mode dir --worker` ignored `--force_update`.** Dir mode hands every file to a
+  worker, also one already in MCRIT, and the worker's `client submit <file>` lacked the flag.
+  Recursive mode updates such a file before reaching its worker, and malpedia mode takes no
+  `--force_update`, so only dir mode passes it on. An empty `--family` or `--version`, which was
+  dropped before, now reaches the worker too.
+
+- **`client submit --mode dir` named the folder, not the file, when skipping a file already in
+  MCRIT.**
+
+- **TODO comments the code already resolves are removed**, and `StorageInterface.getContent` and
+  `setContent` document the snapshot they hold. `clearMatchingCache`, a no-op in both storages, and
+  the `addContent` stub, which neither storage implemented, are gone from the storage interface;
+  nothing in MCRIT or MCRITweb called them. No behaviour changes.
+
+- **Behaviour change: unknown job and result ids answer 404 on the job and result routes (#291).**
+  `GET /jobs/{id}`, `GET /jobs/{id}/result`, `GET /results/{id}`, `GET /results/{id}/job` and
+  `DELETE /jobs/{id}` used to answer 200 with `data: null` (or `num_deleted: 0`) for an id that
+  does not exist; they now answer 404 with `{"status": "failed", "data": {"message": ...}}`.
+  Malformed ids are still 400. A job that exists but has no result yet still answers 200 with
+  `data: null`, as does a stored JSON `null` result. A result whose job is gone is still served
+  in full by `/results/{id}` (also with `compact=true`), and `/results/{id}/job` answers 404 for
+  it. With the default client, `deleteJob` on an unknown id now returns `None` instead of
+  `{'num_deleted': 0}`. With `raise_client_errors=True`, `deleteJob`, `getJobData`,
+  `getResultForJob`, `getResult` and `getJobForResult` raise `McritNotFound` where they returned
+  a value, and `awaitResult` raises it instead of `JobTerminatedError` for an unknown job, and
+  instead of returning `None` when a finished job's result is removed before it is read; the
+  default client is unchanged there. MCRITweb's `/api` passthrough relays these 404s to its API
+  users; its UI is unaffected.
+
+- **A function entry built with its MinHash dropped the MinHash's shingle composition (#292).**
+  `FunctionEntry.__init__` stored it under a misspelled attribute, so `toDict` fell back to an
+  empty composition: memory storage kept none for functions added with their MinHash, and kept
+  the old one when a sample's MinHashes were deleted. The class-level default that hid the typo
+  (marked "FIXME MongoDbStorage fails without this") is gone.
+
+- **Memory storage: substring search (`?`, `!?`) disagreed with MongoDB on values that are not
+  text (#293).** `!?` left out every entry whose field is missing or a number (`sample_id:!?0` found
+  nothing), where MongoDB's negated regex includes them all. `pichash:?…` and `timestamp:?…` never
+  matched, where MongoDB matches the hex digits and the text they are stored as, and a list such as
+  a family's `actors` never matched, where MongoDB matches it when one of its elements does.
+
 ### Fixed
 
 - **`POST /import` answers 400 for an export it refuses, and stores nothing of it (#266).** An
@@ -153,6 +394,119 @@ reasoning is still at hand, rather than reconstructing it from the commit log at
   since `deleteMinHashesForSample` has cleared the stored one by then. Every other caller writes the
   MinHash's composition, as before.
 
+- **The unique-blocks cover broke score ties by dict order** ([#283]). A block's score is 80% the
+  samples it covers and 20% its length, and with one input sample every unique block of 7 to 11
+  instructions scores exactly 100.0. Among those the cover took whichever the storage happened to
+  return last. Ties are now broken by how many hex digits of the block's YARA string are fixed,
+  wildcards not counted, and then by the lowest picblockhash, in both `Worker.getUniqueBlocks` and
+  `UniqueBlocksResult.generateBlockCover`. The same input now always gives the same cover. Scores,
+  the length scoring and every default are unchanged. This prefers longer fixed patterns, not
+  necessarily more distinctive ones: whether it makes rules better, and whether any of the issue's
+  other directions, opt-in above, should become a default, still need the evaluation the issue
+  proposes. `RESULTS_VERSION` is now 4, and since every report job is keyed on it, cached match and
+  unique-blocks reports alike are recomputed once on their next request.
+
+- **On MongoDB, a unique block found in several functions was represented by whichever one the
+  query answered first** ([#283]). It now takes the lowest `function_id`, as memory storage did, so
+  its function, sample and offset, and with `max_blocks_per_function` the cover, no longer depend
+  on document order.
+
+- **A unique-blocks job for samples listed its first option as its family** ([#283]).
+  `Job.family_id` read the job's second argument, which for a samples request is whichever option
+  came first, such as `covers_required`; it now reads `family_id` by name.
+
+- **`UniqueBlocksResult.generateBlockCover` stopped after one block for `required_per_sample=0`**
+  ([#283]). It now clamps it to 1, as `Worker.getUniqueBlocks` already did with `covers_required`,
+  and answers the same 1-of-1 cover as the job.
+
+- **A unique-blocks job's progress overshot 100% on MongoDB and stayed at 0% on memory storage.**
+  On MongoDB it jumped to 100% once the candidates were eliminated and could then read 200%, or
+  far more after the full scan that an instance without the picblockhash index falls back to; on
+  memory storage it stayed at 0% until the end. Each phase now fills a fixed share, so progress only
+  grows and ends at 100%. A terminated job used to be noticed only at the end, and on MongoDB also
+  during that scan and after the elimination. It is now also noticed at each phase boundary and
+  while the Worker builds the blocks' escaped byte strings. On MongoDB, storage also checks while it
+  collects, eliminates (with the index, once per 20,000 candidates) and scores the candidates, and
+  while it extracts their instructions.
+
+- **`McritClient.requestUniqueBlocksForSamples` and `requestUniqueBlocksForFamily` ignored
+  `raw_responses`** and answered the parsed job id; they now answer the `requests.Response`, as most
+  other request methods do. A caller that set `raw_responses` but took the job id from these two
+  methods' answers now has to read it from the response.
+
+- **The queue's `BaseRemoteCallerClass.awaitResult` returns `None` for a job that does not exist or
+  is deleted while it polls (#294)**, as it does for a failed or terminated one, instead of raising
+  `AttributeError`. `McritClient.awaitResult` is a different method and is unchanged.
+
+- **`DELETE /samples/{sample_id}` answers 404 for an unknown sample (#295).** It queued a deletion
+  job for any id and answered 202 with its job id, and the job then did nothing. The families route
+  already checked first. Repeating the deletion of a sample, once its first deletion has run, is now
+  a 404 as well.
+
+- **A worker that released its own jobs left the queue counters showing them in progress (#296).**
+  `MongoQueue.release_all_jobs` requeued the jobs a consumer still held but never touched the
+  counters: `in_progress` kept counting them and `queued` never did, so the status page showed work
+  that no longer ran. A job that had used its last attempt was also left without a failure, so jobs
+  awaiting it (`await_jobs`) waited forever. The worker loops call it to reconcile their locks when
+  a job's `error()` or `complete()` write was lost to a database outage, and `Worker`,
+  `SingleJobWorker` and `SpawningWorker` call it when they leave their `with` block. It now goes
+  through the per-job release that `release_orphaned_jobs` already used for dead workers. Counters
+  already skewed stay so until `GET /jobs/stats?with_refresh=true` recounts them. `LocalQueue`
+  gained a no-op `release_all_jobs`, as its jobs are never held across an exit.
+
+- **`GET /complete_minhashes` now finishes the samples it hashes, as hashing on submission does
+  (#298).** It is how samples submitted with deferred hashing (`addReport` with
+  `calculate_hashes=False`) get their minhashes, but it never recorded which smda produced them and
+  never dropped their disassembly under `STORAGE_DROP_DISASSEMBLY`. Every such sample stayed in
+  `num_samples_with_stale_minhashes` on `/status` and was rehashed by the next `/repair_minhashes`,
+  and its `xcfg` stayed stored on an instance configured to drop it. A stored sample is now marked
+  `minhash_pending` (with a new sparse index) until hashing on submission or this job finishes it.
+  After hashing, the job finishes every pending sample with no function left to hash, whichever run
+  hashed it, so a retried, repeated or overlapping job and a sample with nothing large enough to
+  hash are finished too. `/repair_minhashes` and `recalculateMinHashes` record versions but leave
+  samples pending, as they never drop disassembly, now as hashed by the running smda; the next
+  complete finishes them. Functions without disassembly ([#42]) do not hold their sample back. A
+  function smda cannot rebuild fails the whole job, as before, and the job then finishes no sample.
+  Finishing reads only ids, sizes and whether disassembly is stored: 0.6 s and under 1 MB for 300
+  samples of 210,000 functions, before the disassembly is dropped. The job is still
+  `updateMinHashes`, now with `finish_samples=True`, so MCRITweb files it where it did, though its
+  parameters read `updateMinHashes(None, True)`. Upgrade the workers before the server: an older
+  worker fails the job with a `TypeError` on `finish_samples`. `StorageInterface` gains
+  `getSamplesWithPendingMinHashes` and `getSamplesWithUnhashedFunctions`, and
+  `setMinHashVersionForSamples` a `finish_pending` flag, which a storage of your own has to
+  implement. NOTE that samples stored before this release carry no marker and are never finished by
+  `/complete_minhashes`, including those it already hashed: nothing records which smda or shingler
+  revision computed their minhashes. They stay listed as stale until `/repair_minhashes` rehashes
+  them, and their `xcfg` stays stored either way. The same holds for a pending sample stored by an
+  smda older than the escaper compatibility threshold, or before the shingler revision changed,
+  until `/repair_minhashes` or `recalculateMinHashes` has rehashed it.
+
+- **A function without a sample failed every matching job that met it** (#305). Functions whose
+  sample document is gone (left by imports of older releases, #270, by a delete that stopped
+  half-way, or by a sample deleted while a job ran) hit an `AssertionError` as soon as a PicHash or
+  MinHash match reached them. Matches against such samples are now left out, they no longer take a
+  place in the matching shortlist, and the job logs one warning with how many samples and matches it
+  left out. Comparing such a function with `GET /matches/function/{a}/{b}` answers 404 instead of
+  failing. That route also flagged two functions without a PicHash (stored as PicHash 0) as a
+  PicHash match and no longer does; the rest of that fix is the PicHash 0 entry under Security
+  (#265, #305). Internally, `MatcherInterface._restrictToShortlist` no longer returns a single
+  function's candidates when it cannot resolve sample ids; no shipped matcher reaches that branch.
+
+- **A family's actors given as a string read as one actor per character** ([#57]). An import
+  iterated whatever `family_actors` held for a family, so an export carrying `"APT28"` instead of
+  `["APT28"]` added the actors A, P, T, 2 and 8 to the target family; each is a valid name, so the
+  check against the API's rule let them all through and nothing was logged. `FamilyEntry.fromDict`
+  took `list()` of the stored value the same way. `FamilyEntry.fromDict` reads a stored `actors`
+  value that is not a list as no actors; an export carrying one is refused (#266). Every writer in
+  mcrit stores a list, so only an export edited by hand or written elsewhere was affected;
+  families already imported that way keep the single-character actors until edited.
+
+- Queue statistics on the in-memory backend accept the server's `refresh` keyword,
+  so `GET /jobs/stats` works with LocalQueue as well as MongoQueue.
+
+- Integration CI uses MongoDB 7.0 to avoid MongoDB 8.0's Linux 6.19+ startup refusal
+  (SERVER-121912), and raises the file limit for the suite's WiredTiger collections.
+
 ### Security
 
 - A sample whose SMDA report had no timestamp (missing or empty) was stored, but reading it back
@@ -252,21 +606,6 @@ reasoning is still at hand, rather than reconstructing it from the commit log at
   and logs a warning for the rest. Deduplication of actor names now takes linear time instead of
   quadratic. Families already holding more actors keep them.
 
-### Changed
-
-- **`POST /samples/binary` refuses `is_dump`, `bitness` and `base_addr` values it used to misread.**
-  `is_dump=yes` was read as false, so a dump was disassembled as an unmapped file; `bitness=16`
-  became 32 and an unparsable `base_addr` became 0, each without a word. They are now answered with
-  400 and nothing is enqueued. `is_dump` takes `true`/`True`/`1` or `false`/`False`/`0`, `bitness`
-  32 or 64, `base_addr` a hexadecimal address from 0 to 2**64 - 1, and a blank value (`is_dump=`)
-  still means the parameter is absent. A `filename` longer than 255 characters, a `family` or
-  `version` longer than 64, or any of them with a control character (a newline, a tab, a NUL, an
-  escape sequence) or a line separator, is refused the same way; other characters, spaces and
-  non-ASCII included, are stored as given, as before. A client that sent such a value and got a
-  sample anyway now has to correct it.
-
-### Security
-
 - **A cross compare takes every sample it names once, and at most 1,000 of them.** With
   `sample_group_only=true` each child job held the functions and disassembly of every other sample
   named at once, a repeated id once per repetition: naming a sample of 1,000 functions 40 times in a
@@ -324,75 +663,6 @@ reasoning is still at hand, rather than reconstructing it from the commit log at
   raised `RecursionError` at Python's default limit, leaving the result `null`. The tree is now
   walked with an explicit stack in the same order, so every cross compare that finished before
   yields the same result.
-### Added
-
-- **Four opt-in options for the unique-blocks cover** ([#283]), the other directions the issue
-  proposes, so they can be evaluated against the current cover before any of them becomes a default.
-  All are off by default and leave the cover unchanged unless given. `gentle_length_score` lets
-  blocks past 11 instructions lose length score as 11 / length rather than 1 / (length - 10): a
-  12-instruction block's length score is about 92 instead of 50, so it no longer ranks below a
-  4-instruction block (57). `max_blocks_per_function` caps how many blocks one function of one
-  sample adds to the cover. `demote_generic_blocks` ranks function exits (a block ending in a return
-  that only restores registers and the stack, calls, checks the stack cookie or sets the return
-  value to zero, -1, a flag, a register, a small constant or a local) and blocks that are at least
-  half wildcards behind every other block reaching as many samples; the heuristic is Intel-centric.
-  `exclude_picblockhashes` is a negative set, for siblings that are not in the index: it goes in the
-  body of a POST to either `/uniqueblocks` route, the job stores it as a file rather than in its
-  arguments, and `mcrit.storage.UniqueBlocksResult.picBlockHashesOfReport` computes it from an SMDA
-  report locally. The first three are query parameters on both routes, all four are arguments of
-  `McritClient.requestUniqueBlocksForSamples` and `requestUniqueBlocksForFamily`, and the result's
-  statistics always echo the first three, even when off, and count the blocks the negative set
-  removed. Over the REST API and `McritClient`, an empty negative set and a cap of 0 make the same
-  job as leaving them out. `UniqueBlocksResult.generateBlockCover` takes the cap and the demotion
-  from those statistics, so given the job's `covers_required` and no size filters, the rule MCRITweb
-  renders is the one the job picked.
-
-### Changed
-
-- **`UniqueBlocksResult.generateBlockCover` no longer rescans every block after each pick**
-  ([#283]). It now uses the same cover as `Worker.getUniqueBlocks`, which keeps the blocks in a heap
-  by how many samples each reached when last checked, a count that only shrinks, and rechecks only
-  the block on top until its count is current. It picks the same cover, faster the more blocks it
-  picks: with `covers_required=10`, 20,000 blocks over 50 samples take about 0.1 s instead of 2 s
-  when each reaches 1 to 3 of them, and 0.06 s instead of 0.4 s when they reach up to all 50.
-
-### Fixed
-
-- **The unique-blocks cover broke score ties by dict order** ([#283]). A block's score is 80% the
-  samples it covers and 20% its length, and with one input sample every unique block of 7 to 11
-  instructions scores exactly 100.0. Among those the cover took whichever the storage happened to
-  return last. Ties are now broken by how many hex digits of the block's YARA string are fixed,
-  wildcards not counted, and then by the lowest picblockhash, in both `Worker.getUniqueBlocks` and
-  `UniqueBlocksResult.generateBlockCover`. The same input now always gives the same cover. Scores,
-  the length scoring and every default are unchanged. This prefers longer fixed patterns, not
-  necessarily more distinctive ones: whether it makes rules better, and whether any of the issue's
-  other directions, opt-in above, should become a default, still need the evaluation the issue
-  proposes. `RESULTS_VERSION` is now 3, and since every report job is keyed on it, cached match and
-  unique-blocks reports alike are recomputed once on their next request.
-- **On MongoDB, a unique block found in several functions was represented by whichever one the
-  query answered first** ([#283]). It now takes the lowest `function_id`, as memory storage did, so
-  its function, sample and offset, and with `max_blocks_per_function` the cover, no longer depend
-  on document order.
-- **A unique-blocks job for samples listed its first option as its family** ([#283]).
-  `Job.family_id` read the job's second argument, which for a samples request is whichever option
-  came first, such as `covers_required`; it now reads `family_id` by name.
-- **`UniqueBlocksResult.generateBlockCover` stopped after one block for `required_per_sample=0`**
-  ([#283]). It now clamps it to 1, as `Worker.getUniqueBlocks` already did with `covers_required`,
-  and answers the same 1-of-1 cover as the job.
-- **A unique-blocks job's progress overshot 100% on MongoDB and stayed at 0% on memory storage.**
-  On MongoDB it jumped to 100% once the candidates were eliminated and could then read 200%, or
-  far more after the full scan that an instance without the picblockhash index falls back to; on
-  memory storage it stayed at 0% until the end. Each phase now fills a fixed share, so progress only
-  grows and ends at 100%. A terminated job used to be noticed only at the end, and on MongoDB also
-  during that scan and after the elimination. It is now also noticed at each phase boundary and
-  while the Worker builds the blocks' escaped byte strings. On MongoDB, storage also checks while it
-  collects, eliminates (with the index, once per 20,000 candidates) and scores the candidates, and
-  while it extracts their instructions.
-- **`McritClient.requestUniqueBlocksForSamples` and `requestUniqueBlocksForFamily` ignored
-  `raw_responses`** and answered the parsed job id; they now answer the `requests.Response`, as most
-  other request methods do. A caller that set `raw_responses` but took the job id from these two
-  methods' answers now has to read it from the response.
-### Security
 
 - **Behaviour change: `mcrit server` listens on `127.0.0.1:8000` by default**, as the README always
   said, instead of on every interface. With `MCRIT_AUTH_TOKEN` unset, also the default, the old bind
@@ -422,7 +692,6 @@ reasoning is still at hand, rather than reconstructing it from the commit log at
   (a domain, or a reverse proxy passing its own) needs that name in `MCRIT_ALLOWED_HOSTS`; a
   single-label name listed there can be rebound by anyone who can resolve it on the analyst's
   network.
-### Security
 
 - **`mcrit client query -o` writes its report only under a valid job id.** The file was named after
   the job id exactly as the server answered it, so an id such as
@@ -456,7 +725,6 @@ reasoning is still at hand, rather than reconstructing it from the commit log at
   a `--worker` child was decoded strictly, and under a locale with a strict stdout (`en_US.UTF-8`)
   printing such a name raised `UnicodeEncodeError`. The bytes now print as escapes and the run
   continues: `\xef` in what a `--worker` child printed, `\udcef` in the lines of the command itself.
-### Security
 
 - **Matching copies of one function no longer pairs every copy with every other.** Copies of one
   function share a PicHash. The PicHash stage paired each own copy with every copy a sample holds
@@ -477,273 +745,7 @@ reasoning is still at hand, rather than reconstructing it from the commit log at
   different counts: A, B and C showed 2, 2 and 2 matched functions in X and now show 1, 2 and 1;
   the table filtered to one sample lists one row per remaining pair. What remains linear
   is m own copies against s samples holding the code, which still list m*s matches. `RESULTS_VERSION`
-  goes to 3, so earlier cached results are recomputed on their next request.
-- **`GET /status?with_pichash=True` counts the distinct pichashes from the pichash count index**
-  while that index is complete, instead of a `$group` over the whole functions collection on every
-  call. Measured on a synthetic corpus of 2,000,000 functions with 569,898 distinct pichashes on a
-  local mongod 8.0, median of 5: 1.21 s before, 0.18 s after. The cost now follows the number of
-  distinct hashes, not the number of functions.
-  - Only count documents with `df > 0` are counted, so a hash a sample delete has decremented to 0
-    is not, also when the delete died before removing that document.
-  - An incomplete index, for instance after `recalculatePicHashes` until `rebuildPicHashCountIndex`
-    has run, falls back to the grouping as before.
-  - A function without a pichash is no longer counted as one more distinct hash by the grouping, so
-    the two answers agree. On a corpus where every function has a pichash nothing changes.
-### Added
-
-- **`docs/api_reference.md`, a REST API reference generated from the route table**, listing
-  every route with its methods, what it does and the `McritClient` method that calls it.
-  `python -m mcrit.server.api_reference` rewrites it (`--check` exits 1 when it is stale), every
-  responder now carries the docstring it is described by, and `tests/testApiReference.py` fails
-  when the committed file no longer matches the code, when a route is undocumented, or when a
-  public client method has no docstring or return annotation. Every public `McritClient` method
-  is now typed and documented with the route it calls ([#54]).
-
-### Changed
-
-- **Behaviour change: `McritClient(raw_responses=True)` now answers the `requests.Response` from
-  ten more methods** - `respawn`, `addBinarySample`, `modifyFamily`, `deleteFamily`,
-  `modifySample`, `deleteSample`, `getExportData`, `addImportData`,
-  `requestUniqueBlocksForSamples` and `requestUniqueBlocksForFamily` never checked the mode and
-  answered the parsed data, or `None` for a failed request. A caller in raw mode that relied on
-  that gets the response now, like from every other request method. `search_families`,
-  `search_samples` and `search_functions` are unchanged and still answer the parsed data in raw
-  mode; `getSamplesByFamilyId` and `awaitResult` do not work in raw mode. A test reads the
-  client's source and fails for a request method that ignores the mode ([#54]).
-- **`client submit --mode malpedia` skipped every dump (#280).** The filename pattern lacked the
-  underscore before `dump`, so only `_unpacked` files were collected, with no warning. It now takes
-  `_dump_0x...`, `_dump7_0x...` and `_dump10_0x...` names. Some dumps carry a label after the
-  address, such as `_dump7_0x00350000_loader` (9 of the 109 dumps among 281 samples of 29 families
-  downloaded from Malpedia for #283's evaluation), which `get_base_addr` did not read, so once
-  collected they would have been disassembled as files. In every submit mode, a Malpedia dump name
-  now gives its base address with a label after it; other filenames still need the address at their
-  end.
-- **`client submit --mode recursive` printed every file and submitted none (#281).** A leftover
-  `continue` after the progress line made the submission unreachable. Now that files are submitted,
-  a file directly in the given folder gets no family, where it would have been named after the
-  first folder of the working directory.
-- **`client submit` added an empty sample for a file SMDA found no functions in.** Dir mode already
-  skipped it; file, recursive and malpedia mode, and with them every mode run with `--worker`, which
-  submits each file in file mode, now skip it too, and all four say so.
-- **`client submit --mode recursive` ignored `--force_update`.** A file already in MCRIT is now
-  updated to the family and version its folders name, as dir mode updates it to `--family` and
-  `--version`. What no folder names, MCRIT keeps: the version of a file directly in a family folder,
-  and both for a file directly in the given folder.
-- **`client submit --smda` in file mode never found a report's sample in MCRIT.** It looked up the
-  sha256 of the `.smda` file instead of the one the report names, so a report of a known sample was
-  uploaded again and `--force_update` changed nothing. It now reads the report's sha256, as dir mode
-  does; dir mode with `--worker` runs each file in file mode and gets the same. Such a report is no
-  longer uploaded, so the function names in it are no longer added as labels to the known sample,
-  which dir mode without `--worker` never did either.
-- **`client submit --mode dir --smda` ignored `--force_update`.** It skipped a known report's
-  sample, with a warning when the report named another family or version. Dir and file mode now
-  update the sample to what the report would have been submitted as: the report's family and
-  version, unless `--family` or `--version` is given. What is empty there, MCRIT keeps.
-- **`client submit --mode dir --worker` ignored `--force_update`.** Dir mode hands every file to a
-  worker, also one already in MCRIT, and the worker's `client submit <file>` lacked the flag.
-  Recursive mode updates such a file before reaching its worker, and malpedia mode takes no
-  `--force_update`, so only dir mode passes it on. An empty `--family` or `--version`, which was
-  dropped before, now reaches the worker too.
-- **`client submit --mode dir` named the folder, not the file, when skipping a file already in
-  MCRIT.**
-### Changed
-
-- **TODO comments the code already resolves are removed**, and `StorageInterface.getContent` and
-  `setContent` document the snapshot they hold. `clearMatchingCache`, a no-op in both storages, and
-  the `addContent` stub, which neither storage implemented, are gone from the storage interface;
-  nothing in MCRIT or MCRITweb called them. No behaviour changes.
-### Changed
-
-- **Behaviour change: unknown job and result ids answer 404 on the job and result routes (#291).**
-  `GET /jobs/{id}`, `GET /jobs/{id}/result`, `GET /results/{id}`, `GET /results/{id}/job` and
-  `DELETE /jobs/{id}` used to answer 200 with `data: null` (or `num_deleted: 0`) for an id that
-  does not exist; they now answer 404 with `{"status": "failed", "data": {"message": ...}}`.
-  Malformed ids are still 400. A job that exists but has no result yet still answers 200 with
-  `data: null`, as does a stored JSON `null` result. A result whose job is gone is still served
-  in full by `/results/{id}` (also with `compact=true`), and `/results/{id}/job` answers 404 for
-  it. With the default client, `deleteJob` on an unknown id now returns `None` instead of
-  `{'num_deleted': 0}`. With `raise_client_errors=True`, `deleteJob`, `getJobData`,
-  `getResultForJob`, `getResult` and `getJobForResult` raise `McritNotFound` where they returned
-  a value, and `awaitResult` raises it instead of `JobTerminatedError` for an unknown job, and
-  instead of returning `None` when a finished job's result is removed before it is read; the
-  default client is unchanged there. MCRITweb's `/api` passthrough relays these 404s to its API
-  users; its UI is unaffected.
-- **A function entry built with its MinHash dropped the MinHash's shingle composition (#292).**
-  `FunctionEntry.__init__` stored it under a misspelled attribute, so `toDict` fell back to an
-  empty composition: memory storage kept none for functions added with their MinHash, and kept
-  the old one when a sample's MinHashes were deleted. The class-level default that hid the typo
-  (marked "FIXME MongoDbStorage fails without this") is gone.
-- **Memory storage: substring search (`?`, `!?`) disagreed with MongoDB on values that are not
-  text (#293).** `!?` left out every entry whose field is missing or a number (`sample_id:!?0` found
-  nothing), where MongoDB's negated regex includes them all. `pichash:?…` and `timestamp:?…` never
-  matched, where MongoDB matches the hex digits and the text they are stored as, and a list such as
-  a family's `actors` never matched, where MongoDB matches it when one of its elements does.
-### Added
-
-- **`POST /delete_orphaned_sample_binaries` (`McritClient.deleteOrphanedSampleBinaries`) collects
-  the kept binaries no sample refers to any more** ([#80]). A process dying between deleting a
-  sample and releasing its binary, or while storing one, left files in the `sample_binaries` bucket
-  that nothing deleted, and a deleted sample's id left on a binary shared with another sample kept
-  that binary after the other was deleted too. The job deletes the binaries none of whose samples
-  exists, takes the ids of samples that are gone off the binaries that stay (and deletes one that
-  this leaves with none, its last sample having been deleted while it ran), and deletes chunks
-  without a file document once they are an hour old, since younger ones may be a store still
-  running. As with the queue's sweep, that assumes no store stalls for over an hour and the hosts'
-  clocks agree to within one: a writer paused that long, or one whose clock runs over an hour behind
-  the worker's, could lose chunks it is still writing. Its result counts each (`binaries`,
-  `stale_sample_ids`, `chunk_files`). `dry_run` works as for `POST /delete_orphaned_queue_files`: it
-  is required in the query string, and with `dry_run=true` nothing is changed. A sample submitted
-  while the job runs keeps its binary, because a sample is written before its binary and the job
-  reads the files before it looks up the samples they name. A submission of the same bytes racing
-  the job either keeps the file or stores a fresh copy, as it does against `deleteSample`, so a real
-  run can delete fewer than a dry run counted. A file in the bucket without `metadata.sample_ids` is
-  not one MCRIT wrote and is left alone. An id on a file is looked up whatever its numeric type, so
-  a sample whose `sample_id` an edit stored as `5.0` keeps its binary, and an id that is not a
-  number is kept as if its sample existed. This is a route of its own rather than part of the queue
-  sweep: the bucket belongs to the storage, and the queue may keep its GridFS in another database.
-  An instance that has kept binaries and deleted samples can run it once with `dry_run=true` to see
-  whether anything was left. The in-memory storage answers the same, with no chunks.
-- **`QUEUE_TRANSIENT_JOB_RETENTION_SECONDS` (default 0, off) expires finished ingestion and
-  maintenance jobs (#294).** With a positive value, the queue clean-up deletes such jobs that
-  finished longer ago than that, then their GridFS result and file parameters; a pass deletes at
-  most 1,000, oldest first. Matching, query, cross compare, unique-block and
-  `getBandDfCutoffCoverage` jobs, unknown methods, and failed or terminated jobs are never expired
-  by it. At the default nothing is deleted, as before. A deleted job costs about 7 ms, so a full
-  1,000-job pass takes about 7 s on a local mongod. Queue start creates an index on `payload.method`
-  and `finished_at` for the clean-up query, which takes a moment on a large queue. `finished_at` is
-  naive local time, so keep the retention well above any clock or time zone offset between hosts. A
-  deployment that ships its own config modules needs the setting added; without it the default
-  applies.
-
-### Fixed
-
-- **The queue's `BaseRemoteCallerClass.awaitResult` returns `None` for a job that does not exist or
-  is deleted while it polls (#294)**, as it does for a failed or terminated one, instead of raising
-  `AttributeError`. `McritClient.awaitResult` is a different method and is unchanged.
-- **`DELETE /samples/{sample_id}` answers 404 for an unknown sample (#295).** It queued a deletion
-  job for any id and answered 202 with its job id, and the job then did nothing. The families route
-  already checked first. Repeating the deletion of a sample, once its first deletion has run, is now
-  a 404 as well.
-- **A worker that released its own jobs left the queue counters showing them in progress (#296).**
-  `MongoQueue.release_all_jobs` requeued the jobs a consumer still held but never touched the
-  counters: `in_progress` kept counting them and `queued` never did, so the status page showed work
-  that no longer ran. A job that had used its last attempt was also left without a failure, so jobs
-  awaiting it (`await_jobs`) waited forever. The worker loops call it to reconcile their locks when
-  a job's `error()` or `complete()` write was lost to a database outage, and `Worker`,
-  `SingleJobWorker` and `SpawningWorker` call it when they leave their `with` block. It now goes
-  through the per-job release that `release_orphaned_jobs` already used for dead workers. Counters
-  already skewed stay so until `GET /jobs/stats?with_refresh=true` recounts them. `LocalQueue`
-  gained a no-op `release_all_jobs`, as its jobs are never held across an exit.
-### Added
-
-- **Samples carry `sha256_verified`: whether MCRIT disassembled them itself from bytes of that
-  sha256 (#270, #297).** It is `true` for a sample indexed from a `POST /samples/binary` upload, and
-  `false` for one indexed from a submitted SMDA report (`POST /samples`, the IDA plugin) or brought
-  in by `POST /import` - whatever the export states, since this instance never saw the bytes.
-  Samples stored before this release have no value and read as `null`, as do query samples and
-  samples an older release imports from a newer export. The field is part of every sample listing,
-  `GET /samples/sha256/{sha256}`, search results, job results and exports. A binary upload whose
-  sha256 is already an unverified sample is still refused with 409, but the message now says the
-  sample was indexed from a report or an import rather than this binary, and the answer carries
-  `sample_id` and `sha256_verified`. A binary job that finds such a sample anyway (one that raced a
-  report submission) keeps the bytes under `STORAGE_KEEP_SUBMITTED_BINARIES` without marking the
-  sample verified, as its disassembly is still the report's. This is groundwork for checking or
-  replacing such samples against the real binary, which #270 leaves open.
-- **`GET /complete_minhashes` now finishes the samples it hashes, as hashing on submission does
-  (#298).** It is how samples submitted with deferred hashing (`addReport` with
-  `calculate_hashes=False`) get their minhashes, but it never recorded which smda produced them and
-  never dropped their disassembly under `STORAGE_DROP_DISASSEMBLY`. Every such sample stayed in
-  `num_samples_with_stale_minhashes` on `/status` and was rehashed by the next `/repair_minhashes`,
-  and its `xcfg` stayed stored on an instance configured to drop it. A stored sample is now marked
-  `minhash_pending` (with a new sparse index) until hashing on submission or this job finishes it.
-  After hashing, the job finishes every pending sample with no function left to hash, whichever run
-  hashed it, so a retried, repeated or overlapping job and a sample with nothing large enough to
-  hash are finished too. `/repair_minhashes` and `recalculateMinHashes` record versions but leave
-  samples pending, as they never drop disassembly, now as hashed by the running smda; the next
-  complete finishes them. Functions without disassembly ([#42]) do not hold their sample back. A
-  function smda cannot rebuild fails the whole job, as before, and the job then finishes no sample.
-  Finishing reads only ids, sizes and whether disassembly is stored: 0.6 s and under 1 MB for 300
-  samples of 210,000 functions, before the disassembly is dropped. The job is still
-  `updateMinHashes`, now with `finish_samples=True`, so MCRITweb files it where it did, though its
-  parameters read `updateMinHashes(None, True)`. Upgrade the workers before the server: an older
-  worker fails the job with a `TypeError` on `finish_samples`. `StorageInterface` gains
-  `getSamplesWithPendingMinHashes` and `getSamplesWithUnhashedFunctions`, and
-  `setMinHashVersionForSamples` a `finish_pending` flag, which a storage of your own has to
-  implement. NOTE that samples stored before this release carry no marker and are never finished by
-  `/complete_minhashes`, including those it already hashed: nothing records which smda or shingler
-  revision computed their minhashes. They stay listed as stale until `/repair_minhashes` rehashes
-  them, and their `xcfg` stays stored either way. The same holds for a pending sample stored by an
-  smda older than the escaper compatibility threshold, or before the shingler revision changed,
-  until `/repair_minhashes` or `recalculateMinHashes` has rehashed it.
-### Added
-
-- **Every matching report says what candidate generation left out of it** ([#201], #303), under
-  `info.matching.candidate_generation`: how many (query function, band) lookups
-  `STORAGE_BAND_DF_CUTOFF` skipped of how many, the band hits not fetched for them, the query
-  functions that lost a band, those it cut off (fewer bands left than `band_matches_required`, so
-  only PicHash can still match them) and what the shortlist dropped. `degraded` is true only when
-  the cutoff cut a query function off; shortlist drops are by design and never set it. A degraded
-  job logs one INFO line. This is the per-query side of the coverage report: a fixed cutoff starting
-  to bite shows on the queries it bites instead of recall eroding without a trace, and it is the
-  data that decides whether WAND/MaxScore is worth building. On MongoDB the skipped hashes come from
-  the `(band_hash, df)` index entries inside the band lookup's own aggregation (no band document
-  read, no extra round trip), which repeats the lookup's index seeks. A cutoff of 0, the default,
-  adds no `$unionWith` and costs practically nothing. With a cutoff, the measured minimum on a
-  synthetic 20-band corpus was about +35 ms per 1,000 query functions (0.137 s to 0.172 s for the
-  band lookup), within the run-to-run noise of the measurement. The new setting
-  `STORAGE_BAND_DF_COUNT_SKIPS` (default `True`) turns the count off. Switched off, without a
-  trusted df, or with a storage class that predates the count, `band_df_skips_measured` is `false`
-  with the reason and the skip counts are `null`. Such a result is cached like any other, as its
-  matches are unaffected; after `rebuild_band_df_index`, `force_recalculation` counts it. Matches
-  are unchanged and `RESULTS_VERSION` is not bumped: a report cached before this has no
-  `candidate_generation` key, which reads as "not measured", and comparing a query over time needs
-  `force_recalculation`.
-- **A function without a sample failed every matching job that met it, and functions without a
-  PicHash matched each other** (#305). Functions whose sample document is gone (left by imports of
-  older releases, #270, by a delete that stopped half-way, or by a sample deleted while a job ran)
-  hit an `AssertionError` as soon as a PicHash or MinHash match reached them. Matches against such
-  samples are now left out, they no longer take a place in the matching shortlist, and the job logs
-  one warning with how many samples and matches it left out. Comparing such a function with `GET
-  /matches/function/{a}/{b}` answers 404 instead of failing. A function without a PicHash is stored
-  with pichash 0: sample-vs-sample and sample-vs-group matching reported every two of those as an
-  exact match, matching a sample against the corpus did the same on MongoDB and raised `KeyError` on
-  `MemoryStorage`, `GET /matches/function/{a}/{b}` flagged two of them as a PicHash match, and `GET
-  /query/pichash/0000000000000000` listed every such function on MongoDB. All of them now treat 0 as
-  no PicHash. Internally, `MatcherInterface._restrictToShortlist` no longer returns a single
-  function's candidates when it cannot resolve sample ids; no shipped matcher reaches that branch.
-### Added
-
-- **`POST /jobs/{job_id}/rerun` and `McritClient.requestJobRerun(job_id)` queue a finished, failed
-  or terminated analysis again** from the payload its job stored, and answer the new job's id
-  ([familiary/mcritweb#55]). The new job has the old one's method and arguments, and its input
-  files: the binary or report of a query is not uploaded again but claimed in GridFS and linked to
-  the new job as well, so deleting either job keeps it for the other. Its descriptor is computed with
-  the results version the method declares now, it is never answered from the cache, and it is
-  recorded for the `username` that asked for the rerun. A client could not do this for every job: it
-  has no request for a query from a stored reference, none for `getMatchesForSampleVsGroup`, and its
-  unique-blocks requests take no `force_recalculation`, so a repeat got the cached job back. A cross
-  compare reruns each of the jobs it combined, those it was served from the cache included, so one
-  over n samples queues n + 1 jobs. Only the analyses can be rerun - the matches, queries, cross
-  compares and unique blocks, named in `MinHashIndex.RERUNNABLE_METHODS`, so a method added later is
-  not until it is listed there. A job of any other method, one still queued or running (for a cross
-  compare: any job it combined), and one whose input file is gone answer 409, and nothing is queued;
-  an unknown id answers 404. NOTE that the arguments are repeated as stored, matching knobs included
-  as they were resolved at submission ([#217]): a configuration changed since does not apply, and a
-  job that ran with `shortlist_unavailable` runs with it again. A query's rerun stores its query
-  sample anew, under a new id, and a binary query is disassembled again by the worker's smda.
-  In raw mode `requestJobRerun` answers the `requests.Response`, like `deleteJob`.
-- **A family's actors given as a string read as one actor per character** ([#57]). An import
-  iterated whatever `family_actors` held for a family, so an export carrying `"APT28"` instead of
-  `["APT28"]` added the actors A, P, T, 2 and 8 to the target family; each is a valid name, so the
-  check against the API's rule let them all through and nothing was logged. `FamilyEntry.fromDict`
-  took `list()` of the stored value the same way. `FamilyEntry.fromDict` reads a stored `actors`
-  value that is not a list as no actors; an export carrying one is refused (#266). Every writer in
-  mcrit stores a list, so only an export edited by hand or written elsewhere was affected;
-  families already imported that way keep the single-character actors until edited.
-- Queue statistics on the in-memory backend accept the server's `refresh` keyword,
-  so `GET /jobs/stats` works with LocalQueue as well as MongoQueue.
-- Integration CI uses MongoDB 7.0 to avoid MongoDB 8.0's Linux 6.19+ startup refusal
-  (SERVER-121912), and raises the file limit for the suite's WiredTiger collections.
+  goes to 4, so earlier cached results are recomputed on their next request.
 
 ## [1.16.0] - 2026-10-16
 
