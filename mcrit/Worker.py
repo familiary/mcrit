@@ -613,19 +613,25 @@ class Worker(QueueRemoteCallee):
 
     # Reports PROGRESS
     @Remote(progress=True)
-    def updateMinHashes(self, function_ids, finish_samples=False, progress_reporter=NoProgressReporter()):
+    def updateMinHashes(self, function_ids, progress_reporter=NoProgressReporter()):
         """Find unhashed functions in storage and calculate their MinHashes, optionally filter by function_ids or get function_entries passed directly
 
-        With finish_samples, every sample still waiting for its minhashes is then finished the way
-        updateMinHashesForSample finishes its sample, once nothing in it is left to hash. GET
-        /complete_minhashes asks for it, as that is how samples submitted with deferred hashing get
-        hashed. recalculateMinHashes and updateMinHashesForSample record versions themselves and
-        leave it off.
+        Over the whole corpus (function_ids None), every sample still waiting for its minhashes is
+        then finished the way updateMinHashesForSample finishes its sample, once nothing in it is
+        left to hash. That is the job GET /complete_minhashes queues, and how samples submitted
+        with deferred hashing get hashed. The signature and so the job's parameters stay those of
+        1.16, so a server and workers of either version still run each other's jobs. Calls from
+        within the worker go to _updateMinHashes, which never finishes a sample.
         """
-        return self._updateMinHashes(function_ids, progress_reporter, finish_samples=finish_samples)
+        num_updated = self._updateMinHashes(function_ids, progress_reporter=progress_reporter)
+        if function_ids is None:
+            self._finishPendingSamples()
+        return num_updated
 
-    def _updateMinHashes(self, function_ids, progress_reporter, failed_function_ids=None, finish_samples=False):
-        # failed_function_ids, when given, collects the functions that could not be hashed
+    def _updateMinHashes(self, function_ids, progress_reporter=NoProgressReporter(), failed_function_ids=None) -> int:
+        """Hash the functions in function_ids, or every function without a minhash, and finish no
+        sample: recalculateMinHashes and updateMinHashesForSample record versions themselves.
+        failed_function_ids, when given, collects the functions that could not be hashed."""
         # Counts every MinHash written, across every batch. It has to be initialised before the
         # loops: when there is nothing left to hash the loop body never runs, and returning
         # len(minhashes) then raised UnboundLocalError - so finishing with no work to do failed
@@ -668,8 +674,6 @@ class Worker(QueueRemoteCallee):
                     num_updated += len(minhashes)
                     LOGGER.info("Updated minhashes for %d function entries.", len(minhashes))
                 progress_reporter.step()
-        if finish_samples:
-            self._finishPendingSamples()
         return num_updated
 
     def _finishPendingSamples(self) -> None:
@@ -703,7 +707,7 @@ class Worker(QueueRemoteCallee):
         """Find unhashed functions in storage and calculate their MinHashes, optionally filter by function_ids or get function_entries passed directly"""
         function_entries = self._storage.getFunctionsBySampleId(sample_id)
         if function_entries:
-            update_result = self.updateMinHashes([fe.function_id for fe in function_entries], progress_reporter=progress_reporter)
+            update_result = self._updateMinHashes([fe.function_id for fe in function_entries], progress_reporter=progress_reporter)
         else:
             LOGGER.info("Sample %d did not have any functions, proceeding.", sample_id)
             update_result = 0
