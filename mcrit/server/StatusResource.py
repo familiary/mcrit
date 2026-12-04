@@ -83,6 +83,9 @@ class StatusResource:
 
     @timing
     def on_get_complete_minhashes(self, req, resp):
+        # over the whole corpus the worker also finishes the samples it hashed, as hashing on
+        # submission does; the job stays updateMinHashes(None) as in 1.16, so workers and listings
+        # of either version, MCRITweb's job pages included, take it as they did
         minhash_report = self.index.updateMinHashes(None, force_recalculation=True, username=get_username(req))
         resp.data = jsonify({"status": "successful", "data": minhash_report})
         db_log_msg(self.index, req, "StatusResource.on_get_complete_minhashes - success.")
