@@ -732,6 +732,14 @@ reasoning is still at hand, rather than reconstructing it from the commit log at
   job that ran with `shortlist_unavailable` runs with it again. A query's rerun stores its query
   sample anew, under a new id, and a binary query is disassembled again by the worker's smda.
   In raw mode `requestJobRerun` answers the `requests.Response`, like `deleteJob`.
+- **A family's actors given as a string read as one actor per character** ([#57]). An import
+  iterated whatever `family_actors` held for a family, so an export carrying `"APT28"` instead of
+  `["APT28"]` added the actors A, P, T, 2 and 8 to the target family; each is a valid name, so the
+  check against the API's rule let them all through and nothing was logged. `FamilyEntry.fromDict`
+  took `list()` of the stored value the same way. `FamilyEntry.fromDict` reads a stored `actors`
+  value that is not a list as no actors; an export carrying one is refused (#266). Every writer in
+  mcrit stores a list, so only an export edited by hand or written elsewhere was affected;
+  families already imported that way keep the single-character actors until edited.
 
 ## [1.16.0] - 2026-10-16
 
