@@ -469,17 +469,23 @@ reasoning is still at hand, rather than reconstructing it from the commit log at
   function smda cannot rebuild fails the whole job, as before, and the job then finishes no sample.
   Finishing reads only ids, sizes and whether disassembly is stored: 0.6 s and under 1 MB for 300
   samples of 210,000 functions, before the disassembly is dropped. The job is still
-  `updateMinHashes`, now with `finish_samples=True`, so MCRITweb files it where it did, though its
-  parameters read `updateMinHashes(None, True)`. Upgrade the workers before the server: an older
-  worker fails the job with a `TypeError` on `finish_samples`. `StorageInterface` gains
-  `getSamplesWithPendingMinHashes` and `getSamplesWithUnhashedFunctions`, and
-  `setMinHashVersionForSamples` a `finish_pending` flag, which a storage of your own has to
-  implement. NOTE that samples stored before this release carry no marker and are never finished by
-  `/complete_minhashes`, including those it already hashed: nothing records which smda or shingler
-  revision computed their minhashes. They stay listed as stale until `/repair_minhashes` rehashes
-  them, and their `xcfg` stays stored either way. The same holds for a pending sample stored by an
-  smda older than the escaper compatibility threshold, or before the shingler revision changed,
-  until `/repair_minhashes` or `recalculateMinHashes` has rehashed it.
+  `updateMinHashes(None)` with the parameters of 1.16, `{"0": null}`: the worker finishes samples
+  whenever it hashes the whole corpus, and never for a list of function ids or its own rehashing.
+  MCRITweb and job listings see the same job as before, and mixed versions keep working: an older
+  worker runs a newer server's job as 1.16 did, hashing without finishing, and the samples stay
+  pending until a newer worker runs it. `StorageInterface` gains `getSamplesWithPendingMinHashes`
+  and `getSamplesWithUnhashedFunctions`, and `setMinHashVersionForSamples` a `finish_pending` flag,
+  which a storage of your own has to implement. NOTE that samples stored before this release carry
+  no marker and are never finished by `/complete_minhashes`, including those it already hashed:
+  nothing records which smda or shingler revision computed their minhashes. They stay listed as
+  stale until `/repair_minhashes` rehashes them, and their `xcfg` stays stored either way. The same
+  holds for a pending sample stored by an smda older than the escaper compatibility threshold, or
+  before the shingler revision changed, until `/repair_minhashes` or `recalculateMinHashes` has
+  rehashed it. And once a function smda cannot rebuild is skipped rather than failing the job
+  (#266), a deferred sample holding a hashable function whose stored `xcfg` smda cannot rebuild is
+  never finished by `/complete_minhashes`: it is re-checked on every run, one indexed probe each,
+  and keeps its `xcfg` under `STORAGE_DROP_DISASSEMBLY`. The same sample hashed on submission is
+  finished, as `updateMinHashesForSample` finishes its sample unconditionally.
 
 - **A function without a sample failed every matching job that met it** (#305). Functions whose
   sample document is gone (left by imports of older releases, #270, by a delete that stopped
