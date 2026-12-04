@@ -10,7 +10,7 @@ A query parameter given more than once answers 400 naming it (`RepeatedParameter
 |---|---|---|---|
 | `GET` | `/` | Welcome message; a cheap reachability check for the server. | - |
 | `GET` | `/band_df_cutoff_coverage` | Schedule a job that measures what STORAGE_BAND_DF_CUTOFF skips - band hashes and postings over the cutoff, per band and in total (#201). ``band_df_cutoff`` evaluates another cutoff than the configured one. Answers the job id. | `requestBandDfCutoffCoverage` |
-| `GET` | `/complete_minhashes` | Schedule a job that calculates every missing minhash, for samples whose hashing job failed earlier. Answers the job id. | `completeMinhashes` |
+| `GET` | `/complete_minhashes` | Schedule a job that calculates every missing minhash - for samples submitted with deferred hashing, or whose hashing job failed earlier - and finishes the samples it completes. Answers the job id. | `completeMinhashes` |
 | `GET` | `/config` | Not implemented; answers 501. | - |
 | `POST` | `/delete_orphaned_queue_files` | Schedule a job that deletes the GridFS files and chunks no job refers to any more; with ``dry_run=true`` it only counts them. Answers the job id. | `deleteOrphanedQueueFiles` |
 | `POST` | `/delete_orphaned_sample_binaries` | Schedule a job that deletes the kept binaries (``sample_binaries``) no existing sample refers to any more; with ``dry_run=true`` it only counts them. Answers the job id. | `deleteOrphanedSampleBinaries` |
@@ -63,7 +63,7 @@ A query parameter given more than once answers 400 naming it (`RepeatedParameter
 | `POST` | `/samples/binary` | Submit a raw binary (request body) for disassembly and insertion. Query parameters: ``filename``, ``family``, ``version``, ``is_dump``, ``base_addr`` (hex) and ``bitness`` (32/64) for memory dumps. Answers the job id of the disassembly job. | `addBinarySample` |
 | `POST` | `/samples/ids` | The samples with the comma-separated ids in the body, keyed by sample id; negative ids resolve against query samples, and ids that are not found are left out. | `getSamplesByIds` |
 | `GET` | `/samples/sha256/{sample_sha256}` | One sample by its sha256. Malformed hashes answer 400, unknown ones 404. | `getSampleBySha256` |
-| `DELETE` | `/samples/{sample_id:int}` | Delete a sample and its functions, minhashes and band entries; a family left without samples is removed as well. | `deleteSample` |
+| `DELETE` | `/samples/{sample_id:int}` | Delete a sample and its functions, minhashes and band entries; a family left without samples is removed as well. An unknown sample id answers 404. | `deleteSample` |
 | `GET` | `/samples/{sample_id:int}` | One sample by id. Unknown ids answer 404. | `getSampleById`, `isSampleId` |
 | `PUT` | `/samples/{sample_id:int}` | Modify a sample; JSON body with ``family_name``, ``version``, ``component`` (1-64 printable chars) and/or ``is_library``. Answers 202 on success, 400 for a malformed body. | `modifySample` |
 | `GET` | `/samples/{sample_id:int}/binary` | The raw binary the sample was submitted as, when STORAGE_KEEP_SUBMITTED_BINARIES kept it and STORAGE_SERVE_SUBMITTED_BINARIES allows handing it out (#95). | `getSampleBinary` |
@@ -74,6 +74,8 @@ A query parameter given more than once answers 400 naming it (`RepeatedParameter
 | `GET` | `/search/functions` | Search functions by name (``pichash:``, ``offset:`` and the id/count fields support comparison operators); parameters and answer as for ``/search/families``. | `searchFunctions`, `search_functions` |
 | `GET` | `/search/samples` | Search samples by filename, family, component, version or sha256 (3+ chars); parameters and answer as for ``/search/families``. | `searchSamples`, `search_samples` |
 | `GET` | `/status` | Status and statistics of the instance: database state and timestamp, storage type, number of bands, samples, families, functions and (with ``with_pichash=true``, expensive) unique pichashes, the smda version and escaper fingerprint the instance hashes with. | `getStatus` |
-| `GET` | `/uniqueblocks/family/{family_id:int}` | Schedule a job that finds the basic blocks unique to the family's samples; ``covers_required`` (k of the k-of-n cover) and ``min_instructions`` (drop shorter blocks). Answers the job id. | `requestUniqueBlocksForFamily` |
+| `GET` | `/uniqueblocks/family/{family_id:int}` | Schedule a job that finds the basic blocks unique to the family's samples; ``covers_required`` (k of the k-of-n cover), ``min_instructions`` (drop shorter blocks) and the opt-in ``gentle_length_score``, ``max_blocks_per_function`` and ``demote_generic_blocks``. Answers the job id. | `requestUniqueBlocksForFamily` |
+| `POST` | `/uniqueblocks/family/{family_id:int}` | As GET, with a JSON body ``{"exclude_picblockhashes": [...]}``: blocks with these hashes are left out of the cover (#283). Answers the job id. | `requestUniqueBlocksForFamily` |
 | `GET` | `/uniqueblocks/samples/{comma_separated_sample_ids}` | Schedule a job that finds the basic blocks unique to the comma separated sample ids; parameters as for ``/uniqueblocks/family/{family_id}``. Answers the job id. | `requestUniqueBlocksForSamples` |
+| `POST` | `/uniqueblocks/samples/{comma_separated_sample_ids}` | As GET, with a JSON body ``{"exclude_picblockhashes": [...]}``: blocks with these hashes are left out of the cover (#283). Answers the job id. | `requestUniqueBlocksForSamples` |
 | `GET` | `/version` | The version of the running mcrit server. | `getVersion` |

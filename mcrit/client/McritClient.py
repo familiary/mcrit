@@ -1249,16 +1249,18 @@ class McritClient:
             params["demote_generic_blocks"] = "true"
         return params
 
-    def _requestUniqueBlocks(self, url, params, exclude_picblockhashes):
+    def _requestUniqueBlocks(self, kind, selector, params, exclude_picblockhashes):
         # a negative set goes in a POST body: thousands of hashes do not fit a URL. Checked as the
         # server checks them, so a bad hash fails here rather than as a 400
         if exclude_picblockhashes is not None and not isinstance(exclude_picblockhashes, (list, tuple, set, frozenset)):
             raise ValueError("exclude_picblockhashes must be a list of picblockhashes")
         excluded = sorted({parseBlockHash(block_hash) for block_hash in exclude_picblockhashes or []})
         if excluded:
-            response = self._session.post(url, headers=self.headers, params=params, json={"exclude_picblockhashes": excluded}, timeout=self.timeout)
+            response = self._session.post(
+                f"{self.mcrit_server}/uniqueblocks/{kind}/{selector}", headers=self.headers, params=params, json={"exclude_picblockhashes": excluded}, timeout=self.timeout
+            )
         else:
-            response = self._session.get(url, headers=self.headers, params=params, timeout=self.timeout)
+            response = self._session.get(f"{self.mcrit_server}/uniqueblocks/{kind}/{selector}", headers=self.headers, params=params, timeout=self.timeout)
         if self.raw:
             return self._passthrough(response)
         return self._handle(response)
@@ -1284,7 +1286,7 @@ class McritClient:
         if isinstance(sample_ids, list) and all(isinstance(item, int) for item in sample_ids):
             sample_ids_as_str = ",".join([str(sample_id) for sample_id in sample_ids])
             params = self._getUniqueBlocksParams(covers_required, min_instructions, gentle_length_score, max_blocks_per_function, demote_generic_blocks)
-            result_data = self._requestUniqueBlocks(f"{self.mcrit_server}/uniqueblocks/samples/{sample_ids_as_str}", params, exclude_picblockhashes)
+            result_data = self._requestUniqueBlocks("samples", sample_ids_as_str, params, exclude_picblockhashes)
         else:
             raise ValueError("sample_ids must be a list of int.")
         return result_data
@@ -1306,7 +1308,7 @@ class McritClient:
         """
         if isinstance(family_id, int):
             params = self._getUniqueBlocksParams(covers_required, min_instructions, gentle_length_score, max_blocks_per_function, demote_generic_blocks)
-            result_data = self._requestUniqueBlocks(f"{self.mcrit_server}/uniqueblocks/family/{family_id}", params, exclude_picblockhashes)
+            result_data = self._requestUniqueBlocks("family", family_id, params, exclude_picblockhashes)
         else:
             raise ValueError("family_id must be an int.")
         return result_data
