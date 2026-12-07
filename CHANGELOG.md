@@ -15,12 +15,14 @@ reasoning is still at hand, rather than reconstructing it from the commit log at
 
 ## [Unreleased]
 
+### Added
+
 - **New setting, off by default:** the environment variable `MCRIT_API_COLLECTION_FILES`
   (`McritConfig.API_COLLECTION_FILES`) names [ApiScout](https://github.com/danielplohmann/apiscout)
   WinAPI databases that are handed to SMDA, so that the functions of a memory dump get their API
-  references. Until now every disassembly ran on a default `SmdaConfig()`, which resolves the APIs of
-  files from their import table and those of dumps not at all. It takes `os_name=path` entries
-  separated by `;` or `,`, or a single path. All disassembly goes through it - the worker's
+  references (#318). Until now every disassembly ran on a default `SmdaConfig()`, which resolves
+  the APIs of files from their import table and those of dumps not at all. It takes `os_name=path`
+  entries separated by `;` or `,`, or a single path. All disassembly goes through it - the worker's
   `addBinarySample`, `getMatchesForMappedBinary` and `getMatchesForUnmappedBinary`, and the local
   disassembly of `McritClient` and `mcrit client` - so set it for the workers and for the clients
   alike. Unset, nothing changes, and `RESULTS_VERSION` stays as it is. See the README.
@@ -34,8 +36,10 @@ reasoning is still at hand, rather than reconstructing it from the commit log at
     is handed out again unless the query asks for `force_recalculation`.
   - A database only resolves dumps from the system it was crawled on. SMDA up to 5.0.2 ignores
     the per-DLL `aslr_offset` of a database: harmless for ApiScout's Windows XP and Windows 7
-    databases (all offsets 0), but the Windows 10 1803 one is mostly unusable (5,706 of 86,703 addresses
-    right) until an SMDA release applies the offsets, and is then valid for dumps from the same boot only.
+    databases (all offsets 0), but the Windows 10 1803 one is mostly unusable (5,706 of 86,703
+    addresses right) until an SMDA release applies the offsets, and is then valid for dumps from
+    the same boot only.
+
 ## [1.17.0] - 2026-12-07
 
 **Minor release: hardened imports and requests, a server that listens on loopback by default, and
