@@ -157,7 +157,11 @@ class Worker(QueueRemoteCallee):
             return sample_entry
         sample_entry = self._storage.addSmdaReport(smda_report, sha256_verified=sha256_verified)
         if not sample_entry:
-            return None
+            # None as well when another writer stored the same binary since the lookup above
+            sample_entry = self._storage.getSampleBySha256(smda_report.sha256)
+            if sample_entry:
+                LOGGER.info("Sample was stored by another writer meanwhile: %s", sample_entry)
+            return sample_entry
         LOGGER.info("Added %s", sample_entry)
         function_entries = self._storage.getFunctionsBySampleId(sample_entry.sample_id) or []
         LOGGER.info("Added %d function entries.", len(function_entries))

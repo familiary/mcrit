@@ -763,6 +763,12 @@ class MinHashIndex(QueueRemoteCaller(Worker)):
             return {"existed": True, "sample_info": sample_entry.toDict()}
         sample_entry = storage.addSmdaReport(smda_report)
         if not sample_entry:
+            # None as well when another writer stored the same binary since the lookup above: then it
+            # is answered as the sample that existed
+            sample_entry = storage.getSampleBySha256(smda_report.sha256)
+            if sample_entry:
+                self._storage.updateFunctionLabels(smda_report, username, checked=True)
+                return {"existed": True, "sample_info": sample_entry.toDict()}
             return None
         LOGGER.info("Added %s", sample_entry)
         # ensure that original function_names are also added as labels
