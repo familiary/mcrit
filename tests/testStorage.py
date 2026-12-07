@@ -2477,6 +2477,14 @@ class MongoDbStorageTest(MemoryStorageTest):
         MongoDbStorage._other_labels_due_since.clear()
         self.addCleanup(MongoDbStorage._other_labels_due_since.clear)
 
+    def testDiscardingFunctionsSurvivesAFailedLabelsVersionBump(self):
+        """The functions are gone either way; an import rolling back must not read the bump's
+        failure as their removal having failed, which leaves its families counted too high."""
+        function_ids = self._storageWithLabelledFunctions()
+        with patch.object(self.storage, "_bumpOtherLabelsVersion", side_effect=OperationFailure("settings write refused")):
+            self.storage._discardFunctions(function_ids[:2])
+        self.assertEqual(0, self.storage._getDb().functions.count_documents({"function_id": {"$in": function_ids[:2]}}))
+
     def testOtherLabelsAreStoredButNeverReturned(self):
         function_ids = self._storageWithLabelledFunctions()
         labelled, named = function_ids[0], function_ids[1]

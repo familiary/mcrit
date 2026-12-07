@@ -2516,7 +2516,13 @@ class MongoDbStorage(StorageInterface):
         self._deleteXcfgForFunctionIds(function_ids)
         for offset in range(0, len(function_ids), 10000):
             self._getDb().functions.delete_many({"function_id": {"$in": function_ids[offset : offset + 10000]}})
-        self._bumpOtherLabelsVersion()
+        # best effort: the functions are gone, and a caller undoing a failed import reads an error
+        # here as their removal having failed. A missed bump only leaves other processes listing
+        # labels that no function holds any more, which match nothing.
+        try:
+            self._bumpOtherLabelsVersion()
+        except Exception:
+            LOGGER.exception("Could not bump the other labels version after removing functions.")
 
     def discardImportedSample(self, sample_entry: "SampleEntry") -> None:
         sample_id = sample_entry.sample_id
