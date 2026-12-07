@@ -9,13 +9,13 @@ import threading
 import time
 import traceback
 import uuid
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from importlib.metadata import PackageNotFoundError
 from importlib.metadata import version as package_version
-from itertools import zip_longest
+from itertools import batched, zip_longest
 from operator import itemgetter
-from typing import TYPE_CHECKING, Any, Dict, Iterable, Iterator, List, Optional, Set, Tuple, Union
+from typing import TYPE_CHECKING, Any, Callable, Dict, Iterable, Iterator, List, Optional, Set, Tuple, Union
 
 import gridfs
 import numpy as np
@@ -25,7 +25,7 @@ from gridfs.errors import FileExists
 from packaging import version
 from picblocks.blockhasher import BlockHasher
 from pymongo import MongoClient, UpdateMany, UpdateOne
-from pymongo.errors import BulkWriteError, DocumentTooLarge, ExecutionTimeout, OperationFailure, PyMongoError
+from pymongo.errors import BulkWriteError, DocumentTooLarge, DuplicateKeyError, ExecutionTimeout, OperationFailure, PyMongoError
 from smda.common.BinaryInfo import BinaryInfo
 from smda.common.SmdaFunction import SmdaFunction
 from smda.SmdaConfig import SmdaConfig
@@ -46,11 +46,12 @@ from mcrit.libs.utility import decode_two_complement, encode_two_complement
 from mcrit.minhash.MinHash import MinHash
 from mcrit.minhash.MinHasher import MINHASH_SHINGLER_REVISION, SHINGLER_REVISION_SINCE
 from mcrit.storage.FamilyEntry import FamilyEntry
-from mcrit.storage.FunctionEntry import OTHER_LABELS_FIELD, FunctionEntry, otherLabels, smdaFunctionFromXcfg
+from mcrit.storage.FunctionEntry import OTHER_LABELS_FIELD, FunctionEntry, otherLabels, picBlockHashEntries, smdaFunctionFromXcfg
 from mcrit.storage.FunctionLabelEntry import FunctionLabelEntry
 from mcrit.storage.MatchingCache import MatchingCache
 from mcrit.storage.SampleEntry import SampleEntry
-from mcrit.storage.StorageInterface import BinaryStream, StorageInterface
+from mcrit.storage.StorageInterface import BandDfSkips, BinaryStream, StorageInterface, isSha256
+from mcrit.storage.UniqueBlocksResult import UniqueBlocksProgressReporter, blockScore
 
 LOGGER = logging.getLogger(__name__)
 
@@ -470,6 +471,8 @@ class MongoDbStorage(StorageInterface):
     # keys collapses to as few as one count document, so tying the two together would make the
     # write batch follow how repetitive the corpus is rather than how large a write should be.
     _PICHASH_COUNT_WRITE_BATCH = 10000
+    # function documents given their minhash, or band hashes given their postings, per bulk_write
+    _MINHASH_UPDATE_BATCH = 10000
 
     _database: Optional["Database"]
 
@@ -590,11 +593,15 @@ class MongoDbStorage(StorageInterface):
             if not self.isBandDfIndexComplete():
                 self._setBandDfIndexComplete(True)
             if not self.isPicHashCountIndexComplete():
+                # counts left untrusted with no function behind them - an import whose counting
+                # failed after earlier samples were counted, then rolled back - would be trusted
+                # again with the flag, and counted twice by the next import of those samples
+                self._getDb()[self._PICHASH_COUNT_COLLECTION].delete_many({})
                 self._setPicHashCountIndexComplete(True)
             if not self.isOtherLabelsComplete():
                 self._setOtherLabelsComplete(True)
         self._getDb()["samples"].create_index("sample_id")
-        self._getDb()["samples"].create_index("sha256")
+        self._ensureUniqueSampleSha256()
         self._getDb()["samples"].create_index("family_id")
         # the stale-minhash count on /status is a distinct plus a count over this field (#142)
         self._getDb()["samples"].create_index("minhash_smda_version")
@@ -606,11 +613,13 @@ class MongoDbStorage(StorageInterface):
         self._getDb()["samples"].create_index([("pichash_smda_version", 1), ("smda_version", 1)])
         # and the distinct over the reports' versions it builds that count from
         self._getDb()["samples"].create_index("smda_version")
+        # the samples /complete_minhashes finishes; sparse, as only samples still pending carry it
+        self._getDb()["samples"].create_index("minhash_pending.smda_version", sparse=True)
         # and the count of samples the running smda found impossible to rehash; sparse, as few are, and
         # so the planner cannot pick it for the $ne both stale queries carry, which would read it whole
         self._getDb()["samples"].create_index("pichash_unrehashable_smda_version", sparse=True)
         self._getDb()["families"].create_index("family_id")
-        self._getDb()["families"].create_index("family_name")
+        self._ensureUniqueFamilyNames()
         self._getDb()["functions"].create_index("function_id")
         self._getDb()["functions"].create_index("sample_id")
         self._getDb()["functions"].create_index("family_id")
@@ -782,6 +791,105 @@ class MongoDbStorage(StorageInterface):
             {"$or": [{self._OTHER_LABELS_DUE_SETTING: due_at}, {self._OTHER_LABELS_DUE_SETTING: {"$exists": False}}]}, {"$set": {self._OTHER_LABELS_DUE_SETTING: now}}
         )
         return bool(noted.modified_count)
+
+    def _ensureUniqueFamilyNames(self) -> None:
+        """Index family_name as unique, so that ensureFamily's upsert tells atomically whether it created
+        a family (#299). A database that holds a name twice already cannot have the index: its duplicate
+        names are logged as an error and nothing is merged. ensureFamily works the same there, but two
+        writers upserting one new name at the same moment can then both insert it."""
+        families = self._getDb()["families"]
+        # older instances created it without the constraint. A concurrent start may replace it too,
+        # and its drop_index can abort this build, so the build is tried a second time; a name added
+        # twice meanwhile fails it as well: judged by what is there after
+        for _ in range(2):
+            indexes = families.index_information()
+            if indexes.get("family_name_1", {}).get("unique"):
+                return
+            duplicates = self._findDuplicateFamilyNames()
+            if duplicates:
+                break
+            if "family_name_1" in indexes:
+                with contextlib.suppress(OperationFailure):
+                    families.drop_index("family_name_1")
+            with contextlib.suppress(OperationFailure):
+                families.create_index("family_name", unique=True)
+        else:
+            indexes = families.index_information()
+            if indexes.get("family_name_1", {}).get("unique"):
+                return
+            duplicates = self._findDuplicateFamilyNames()
+        if "family_name_1" not in indexes:
+            families.create_index("family_name")
+        if duplicates:
+            LOGGER.error(
+                "Family names are not unique, so adding a family cannot check atomically whether it exists. Merge or rename the families named %s.",
+                duplicates,
+            )
+        else:
+            LOGGER.warning("Family names could not be indexed as unique, another process starting may have been building the index. The next start tries again.")
+
+    def _findDuplicateFamilyNames(self) -> List[str]:
+        pipeline = [{"$group": {"_id": "$family_name", "count": {"$sum": 1}}}, {"$match": {"count": {"$gt": 1}}}, {"$sort": {"_id": 1}}]
+        return [row["_id"] for row in self._getDb()["families"].aggregate(pipeline)]
+
+    def _ensureUniqueSampleSha256(self) -> None:
+        """Index samples by sha256 as unique, so that two submissions of one binary at the same moment
+        cannot both store it: the later insert is refused and answered as a sample that existed. Both
+        had passed the lookup before either inserted, so the lookup alone never closed that window. As
+        for family names, a database that holds a sha256 twice already cannot have the index: the
+        duplicates are logged as an error, nothing is deleted, and samples are stored as before."""
+        samples = self._getDb()["samples"]
+        # the same build as _ensureUniqueFamilyNames: an older instance has the index without the
+        # constraint, and a concurrent start may be replacing it, so it is tried a second time
+        for _ in range(2):
+            indexes = samples.index_information()
+            if indexes.get("sha256_1", {}).get("unique"):
+                return
+            duplicates = self._findDuplicateSampleSha256s()
+            if duplicates:
+                break
+            if "sha256_1" in indexes:
+                with contextlib.suppress(OperationFailure):
+                    samples.drop_index("sha256_1")
+            with contextlib.suppress(OperationFailure):
+                samples.create_index("sha256", unique=True)
+        else:
+            indexes = samples.index_information()
+            if indexes.get("sha256_1", {}).get("unique"):
+                return
+            duplicates = self._findDuplicateSampleSha256s()
+        if "sha256_1" not in indexes:
+            samples.create_index("sha256")
+        if duplicates:
+            LOGGER.error(
+                "Samples are stored more than once by sha256, so two submissions of one binary at the same moment can both store it. Delete all but one sample of each (sha256: sample ids): %s.",
+                duplicates,
+            )
+        else:
+            LOGGER.warning("Sample sha256s could not be indexed as unique, another process starting may have been building the index. The next start tries again.")
+
+    def _findDuplicateSampleSha256s(self) -> Dict[str, List[int]]:
+        pipeline = [
+            {"$group": {"_id": "$sha256", "count": {"$sum": 1}, "sample_ids": {"$push": "$sample_id"}}},
+            {"$match": {"count": {"$gt": 1}}},
+            {"$sort": {"_id": 1}},
+        ]
+        return {row["_id"]: sorted(row["sample_ids"]) for row in self._getDb()["samples"].aggregate(pipeline)}
+
+    def _insertSampleDocument(self, sample_document: Dict) -> bool:
+        """Insert a sample, or answer False when the unique index finds its sha256 stored already: another
+        writer stored the same binary since this one looked it up. Any other failure is raised as
+        _dbInsert raises it."""
+        try:
+            self._getDb()["samples"].insert_one(self._toBinary(sample_document))
+        except DuplicateKeyError as exc:
+            if (exc.details or {}).get("keyPattern") == {"sha256": 1}:
+                return False
+            raise ValueError("Database insert failed.") from exc
+        except Exception:
+            self._dbLogError('Database insert for collection "samples" failed.', details={"traceback": traceback.format_exc().split("\n")})
+            raise ValueError("Database insert failed.")
+        return True
 
     def _removeCounterDuplicates(self) -> None:
         # one-off cleanup for #105: releases before 1.6.2 upserted a fresh {name, value: 1} document on every
@@ -1054,7 +1162,7 @@ class MongoDbStorage(StorageInterface):
         for collection, documents in self._extractXcfgDocuments(function_dicts).items():
             self._dbInsertMany(collection, documents)
 
-    def _fetchXcfgBlobs(self, function_ids: List[int]) -> Dict[int, str]:
+    def _fetchXcfgBlobs(self, function_ids: List[int], progress_reporter=None) -> Dict[int, str]:
         """One `$in` per collection for a whole batch of ids - never one query per function,
         which is the N+1 shape #111 removed elsewhere."""
         blobs = {}
@@ -1064,6 +1172,8 @@ class MongoDbStorage(StorageInterface):
                 continue
             for document in self._getDb()[collection].find({"_id": {"$in": ids}}):
                 blobs[document["_id"]] = document["_xcfg"]
+                if progress_reporter is not None:
+                    progress_reporter.step()
         return blobs
 
     def _attachXcfgBlobs(self, function_documents: List[Dict]) -> None:
@@ -1295,19 +1405,37 @@ class MongoDbStorage(StorageInterface):
         if family_id != 0 and self._getDb().samples.count_documents({"family_id": family_id}, limit=1) == 0:
             self._getDb().families.delete_one({"family_id": family_id})
 
-    def _ensureFamilyDocument(self, family_id: int, family_name: str) -> None:
-        """Create the family document for an id that samples reference but no document describes.
+    def _ensureFamilyDocument(self, family_id: int, family_name: str) -> int:
+        """Create the family document for an id that samples reference but no document describes, and
+        answer the family id they are filed under then.
 
         Imports carry family ids from the exporting instance; a sample whose family document is
-        missing would otherwise have its statistics increments silently discarded (#151).
+        missing would otherwise have its statistics increments silently discarded (#151). Writers call
+        this once they have filed a sample, so that a failed import removing the family in between
+        (#299) does not leave it without one. When another family carries the name by now, the samples
+        and functions filed under the id are re-filed onto that one: a name is one family.
         """
-        self._getDb().families.update_one(
-            {"family_id": family_id},
-            {"$setOnInsert": FamilyEntry(family_name=family_name, family_id=family_id).toDict()},
-            upsert=True,
-        )
-        # the id came from elsewhere (an import): the counter must never hand it out again
-        self._getDb().counters.update_one({"name": "families"}, {"$max": {"value": family_id + 1}}, upsert=True)
+        while True:
+            try:
+                upserted = self._getDb().families.update_one(
+                    {"family_id": family_id},
+                    {"$setOnInsert": FamilyEntry(family_name=family_name, family_id=family_id).toDict()},
+                    upsert=True,
+                )
+            except DuplicateKeyError:
+                other_family_id = self.getFamilyId(family_name)
+                # deleted again since: the name is free once more
+                if other_family_id is None:
+                    continue
+                self._getDb().samples.update_many({"family_id": family_id}, {"$set": {"family_id": other_family_id}})
+                self._getDb().functions.update_many({"family_id": family_id}, {"$set": {"family_id": other_family_id}})
+                LOGGER.warning("Family %d has no document, and its name %r is family %d's: its samples and functions are filed there.", family_id, family_name, other_family_id)
+                self._updateDbState()
+                return other_family_id
+            if upserted.upserted_id is not None:
+                # the id may have come from elsewhere (an import): the counter must never hand it out again
+                self._getDb().counters.update_one({"name": "families"}, {"$max": {"value": family_id + 1}}, upsert=True)
+            return family_id
 
     def _pullBandEntries(self, function_minhashes: List[Dict[str, Any]]) -> int:
         """Take the given functions' minhashes out of the band index; how many had one."""
@@ -1316,11 +1444,17 @@ class MongoDbStorage(StorageInterface):
         minhashes_to_remove: Dict[int, Dict[int, List[int]]] = {band_number: {} for band_number in range(self._storage_config.STORAGE_NUM_BANDS)}
         num_hashed = 0
         for function_minhash in function_minhashes:
-            minhash = self._getMinHashFromStorage(function_minhash)
+            minhash_bytes = bytes.fromhex(function_minhash.get("minhash") or "")
             # remove minhash entries, if necessary
-            if not minhash or not minhash.hasMinHash():
+            if not minhash_bytes:
                 continue
             num_hashed += 1
+            # judged by its bytes before it is read: reading or banding one that cannot have been
+            # banded raised, on every attempt to delete its sample or repair its minhashes
+            if not self._hasBandableLength(minhash_bytes):
+                LOGGER.warning("Function %d holds a minhash of %d bytes, which cannot have band entries.", function_minhash["function_id"], len(minhash_bytes))
+                continue
+            minhash = MinHash(function_id=function_minhash["function_id"], minhash_bytes=minhash_bytes, minhash_bits=self._minhash_config.MINHASH_SIGNATURE_BITS)
             band_hashes = self.getBandHashesForMinHash(minhash)
             for band_number, band_hash in sorted(band_hashes.items()):
                 if band_hash not in minhashes_to_remove[band_number]:
@@ -1338,11 +1472,67 @@ class MongoDbStorage(StorageInterface):
         self._getDb().samples.update_one({"sample_id": sample_id}, {"$unset": {"minhash_smda_version": "", "minhash_shingler_revision": ""}})
         return num_hashed
 
-    def setMinHashVersionForSamples(self, smda_version: str, sample_ids: Optional[List[int]] = None, except_sample_ids: Optional[Iterable[int]] = None) -> None:
+    def setMinHashVersionForSamples(
+        self, smda_version: str, sample_ids: Optional[List[int]] = None, except_sample_ids: Optional[Iterable[int]] = None, finish_pending: bool = False
+    ) -> None:
         query: Dict[str, Any] = {} if sample_ids is None else {"sample_id": {"$in": list(sample_ids)}}
         if except_sample_ids:
             query = {"$and": [query, {"sample_id": {"$nin": list(except_sample_ids)}}]}
-        self._getDb().samples.update_many(query, {"$set": {"minhash_smda_version": smda_version, "minhash_shingler_revision": MINHASH_SHINGLER_REVISION}})
+        update: Dict[str, Any] = {"$set": {"minhash_smda_version": smda_version, "minhash_shingler_revision": MINHASH_SHINGLER_REVISION}}
+        if finish_pending:
+            update["$unset"] = {"minhash_pending": ""}
+        self._getDb().samples.update_many(query, update)
+        if not finish_pending:
+            # still pending, now as hashed by this smda and shingler revision
+            pending = {"minhash_pending.smda_version": smda_version, "minhash_pending.shingler_revision": MINHASH_SHINGLER_REVISION}
+            self._getDb().samples.update_many({"$and": [query, {"minhash_pending": {"$exists": True}}]}, {"$set": pending})
+
+    def getSamplesWithPendingMinHashes(self, threshold_version: str) -> List[int]:
+        # few distinct versions are ever pending, so compare those rather than every document
+        threshold = version.parse(threshold_version)
+        has_marker = {"minhash_pending.smda_version": {"$exists": True}}
+        recorded = self._getDb().samples.distinct("minhash_pending.smda_version", has_marker)
+        compatible = [value for value in recorded if not self._isStaleMinHashVersion(value, threshold)]
+        if not compatible:
+            return []
+        query = {"minhash_pending.smda_version": {"$in": compatible}, "minhash_pending.shingler_revision": MINHASH_SHINGLER_REVISION}
+        return sorted(document["sample_id"] for document in self._getDb().samples.find(query, {"sample_id": 1, "_id": 0}))
+
+    # the first query for a sample's candidates is this small: before hashing, the first candidate
+    # already settles the sample; after it, there are none
+    _UNHASHED_PROBE_SIZE = 16
+    _UNHASHED_CHECK_BATCH_SIZE = 1000
+
+    def getSamplesWithUnhashedFunctions(self, sample_ids: List[int]) -> Set[int]:
+        hashable_query = self._hashableSizeQuery()
+        if hashable_query is None:
+            return set()
+        unhashed_sample_ids = set()
+        for sample_id in sample_ids:
+            if sample_id < 0:
+                continue
+            # one sample at a time, on the sample_id index
+            query = {"sample_id": sample_id, "minhash": "", **hashable_query}
+            probe = [document["function_id"] for document in self._getDb().functions.find(query, {"_id": 0, "function_id": 1}).limit(self._UNHASHED_PROBE_SIZE)]
+            if self._hasStoredXcfg(probe):
+                unhashed_sample_ids.add(sample_id)
+                continue
+            if len(probe) < self._UNHASHED_PROBE_SIZE:
+                continue
+            with self._getDb().functions.find(query, {"_id": 0, "function_id": 1}).batch_size(self._UNHASHED_CHECK_BATCH_SIZE) as cursor:
+                for function_ids in self._batchedIds(cursor, self._UNHASHED_CHECK_BATCH_SIZE):
+                    if self._hasStoredXcfg(function_ids):
+                        unhashed_sample_ids.add(sample_id)
+                        break
+        return unhashed_sample_ids
+
+    def _hasStoredXcfg(self, function_ids: List[int]) -> bool:
+        """Whether any of these (non-query) functions has disassembly in the xcfg collection, where
+        "{}" means none, as _attachXcfgBlobs reads it. A pending sample was stored by a release that
+        keeps disassembly there only, so an inline _xcfg (#137) is not looked for."""
+        if not function_ids:
+            return False
+        return self._getDb().xcfg.find_one({"_id": {"$in": function_ids}, "_xcfg": {"$nin": ["", "{}", None]}}, {"_id": 1}) is not None
 
     def _staleMinHashVersionQuery(self, threshold_version: str) -> Dict[str, Any]:
         """Samples carry few distinct recorded versions, so compare those instead of every document."""
@@ -1464,6 +1654,7 @@ class MongoDbStorage(StorageInterface):
                     num_functions_moved = (
                         self._getDb().functions.update_many({"sample_id": sample_id, "family_id": old_family_id}, {"$set": {"family_id": family_id}}).modified_count
                     )
+                    family_id = self._ensureFamilyDocument(family_id, family_name)
                     self._updateFamilyStats(old_family_id, -1, -num_functions_moved, -int(is_library))
                     self._updateFamilyStats(family_id, +1, num_functions_moved, int(is_library))
                     self._deleteFamilyIfEmpty(old_family_id)
@@ -1506,32 +1697,40 @@ class MongoDbStorage(StorageInterface):
             self._updateDbState()
         # the family's own name is not a rename: merging a family into itself deleted the document its
         # samples still point to, or for family 0 doubled its counters. Compared with the stored name
-        # rather than looked up, because another family may carry the same name: recomputeFamilyStats
-        # re-creates a missing family document under the name its samples carry
+        # rather than looked up, because another family may carry the same name in a database from
+        # before family names were unique (#299)
         if "family_name" in update_information and update_information["family_name"] != old_family_info.family_name:
             old_family_info = self.getFamily(family_id)
             family_name = update_information["family_name"]
             new_family_id = self.addFamily(family_name)
-            new_family_info = self.getFamily(new_family_id)
-            assert old_family_info is not None and new_family_info is not None
-            new_num_samples = new_family_info.num_samples + old_family_info.num_samples
-            new_num_functions = new_family_info.num_functions + old_family_info.num_functions
-            new_num_lib_samples = new_family_info.num_library_samples + old_family_info.num_library_samples
+            assert old_family_info is not None
             # update family_entry
             if family_id == 0:
                 self._getDb().families.update_one({"family_id": 0}, {"$set": {"num_samples": 0, "num_functions": 0, "num_library_samples": 0}})
             else:
                 self._getDb().families.delete_one({"family_id": family_id})
-            # the attribution moves with the samples: a rename onto an existing family merges
-            # both actor lists (a review of #57 caught the rename dropping them)
-            merged_actors = FamilyEntry.normalizeActors(list(new_family_info.actors or []) + list(old_family_info.actors or []))
-            self._getDb().families.update_one(
-                {"family_id": new_family_id},
-                {"$set": {"num_samples": new_num_samples, "num_functions": new_num_functions, "num_library_samples": new_num_lib_samples, "actors": merged_actors}},
-            )
             # update sample_entry and function_entries with new family information
             self._getDb().samples.update_many({"family_id": family_id}, {"$set": {"family_id": new_family_id, "family": family_name}})
             self._getDb().functions.update_many({"family_id": family_id}, {"$set": {"family_id": new_family_id}})
+            # a failing import may have removed the family addFamily answered while it held no sample
+            # (#299): ensured once the samples are filed, as every writer does, and counted onto after
+            new_family_id = self._ensureFamilyDocument(new_family_id, family_name)
+            new_family_info = self.getFamily(new_family_id)
+            assert new_family_info is not None
+            # the attribution moves with the samples: a rename onto an existing family merges
+            # both actor lists (a review of #57 caught the rename dropping them), up to MAX_ACTORS
+            # as an import does - uncapped, renaming many families into one grew it without bound
+            merged_actors, num_dropped = FamilyEntry.mergeActors(new_family_info.actors, old_family_info.actors)
+            if num_dropped:
+                LOGGER.warning(
+                    "Family %d would be attributed to more than %d actors, dropping %d actors of merged family %d.", new_family_id, FamilyEntry.MAX_ACTORS, num_dropped, family_id
+                )
+            family_increments = {
+                "num_samples": old_family_info.num_samples,
+                "num_functions": old_family_info.num_functions,
+                "num_library_samples": old_family_info.num_library_samples,
+            }
+            self._getDb().families.update_one({"family_id": new_family_id}, {"$inc": family_increments, "$set": {"actors": merged_actors}})
             self._updateDbState()
         return True
 
@@ -1778,6 +1977,91 @@ class MongoDbStorage(StorageInterface):
             had_binary = True
         return had_binary
 
+    # a chunk group without its file document can be a binary put() is still writing: GridFS stores
+    # the chunks first, so only ids older than this are taken as leftovers, as the queue's sweep does
+    _ORPHANED_BINARY_CHUNKS_MIN_AGE = datetime.timedelta(hours=1)
+
+    def deleteOrphanedSampleBinaries(self, dry_run: bool = False) -> Dict[str, Any]:
+        """Collect what a process dying in deleteSample or storeSampleBinary left in the bucket (#80):
+        binaries whose samples are all gone, binaries a release emptied but did not delete, and the
+        chunks of a put() that never wrote its file document.
+
+        Files are read in batches, and only then are the samples they name looked up: a sample is
+        written before storeSampleBinary links it to a file, so every sample a file names when it is
+        read is found, and a sample submitted during the sweep keeps its binary. Sample ids are not
+        reused, so an id found missing stays missing and can be taken off. A binary is deleted the way
+        _releaseBinaryFile deletes one, retired by the update that checks no sample is on it, so a
+        submission of the same bytes racing the sweep either keeps it or stores a fresh copy.
+
+        A binary is counted when this sweep's retirement matched it. GridFS's delete() does not say
+        whether the file was still there, so a binary that a release or a second sweep running at
+        the same time deleted as well can be counted by a sweep that did not delete it, or twice."""
+        # taken before anything is read: a chunk group older than this was complete before the sweep began
+        chunk_cutoff = datetime.datetime.now(datetime.UTC) - self._ORPHANED_BINARY_CHUNKS_MIN_AGE
+        report: Dict[str, Any] = {"dry_run": dry_run, "binaries": 0, "stale_sample_ids": 0, "chunk_files": 0}
+        # batch_size: a getMore after each batch is handled, so no cursor sits idle while large binaries are deleted
+        for batch in batched(self._getBinaryFiles().find({}, {"metadata.sample_ids": 1}).batch_size(1000), 1000):
+            self._deleteOrphanedBinaryBatch(batch, dry_run, report)
+        binary_chunks = self._getDb()[f"{self._BINARIES_BUCKET}.chunks"]
+        # a streamed $group rather than distinct(), whose answer is one document
+        groups = (group["_id"] for group in binary_chunks.aggregate([{"$group": {"_id": "$files_id"}}], allowDiskUse=True, batchSize=1000))
+        old_groups = (files_id for files_id in groups if isinstance(files_id, ObjectId) and files_id.generation_time < chunk_cutoff)
+        for chunk_batch in batched(old_groups, 1000):
+            # checked against the files right before deleting, not against what the scan above saw
+            with_document = {document["_id"] for document in self._getBinaryFiles().find({"_id": {"$in": list(chunk_batch)}}, {"_id": 1})}
+            orphaned = [files_id for files_id in chunk_batch if files_id not in with_document]
+            report["chunk_files"] += len(orphaned)
+            if orphaned and not dry_run:
+                binary_chunks.delete_many({"files_id": {"$in": orphaned}})
+        return report
+
+    def _deleteOrphanedBinaryBatch(self, documents: Iterable[Dict[str, Any]], dry_run: bool, report: Dict[str, Any]) -> None:
+        # a file without a list of samples is not one storeSampleBinary wrote, and not this sweep's to judge
+        files = [(document["_id"], document["metadata"]["sample_ids"]) for document in documents if isinstance((document.get("metadata") or {}).get("sample_ids"), list)]
+        existing = self._existingSampleIds(sample_id for _, sample_ids in files for sample_id in sample_ids)
+        for file_id, sample_ids in files:
+            # an id that is not a number names no sample to look up, and is kept as if it did
+            stale = [sample_id for sample_id in sample_ids if self._canLookUpSampleId(sample_id) and sample_id not in existing]
+            if len(stale) < len(sample_ids):
+                # still the binary of a sample: only the samples that are gone come off it, so that
+                # it goes with the last one that exists rather than staying on their account - or
+                # goes here, when that one was deleted after the file was read: its release saw the
+                # gone ids still on the file and kept it
+                if stale and not dry_run and self._retireAndDeleteOrphanedBinary(file_id, stale):
+                    report["binaries"] += 1
+                else:
+                    report["stale_sample_ids"] += len(stale)
+            elif dry_run or self._retireAndDeleteOrphanedBinary(file_id, stale):
+                report["binaries"] += 1
+            else:
+                # a submission of the same bytes linked its sample to the file in between: it stays
+                report["stale_sample_ids"] += len(stale)
+
+    def _existingSampleIds(self, sample_ids: Iterable[Any]) -> Set[Any]:
+        """Which of the ids belong to a sample - a query sample for a negative one, as in isSampleId.
+
+        Every number is looked up, whatever its type: $in matches 5 to a sample_id stored as 5.0,
+        and 5 == 5.0 in the set answered, so either finds the other."""
+        db = self._getDb()
+        ids = {sample_id for sample_id in sample_ids if self._canLookUpSampleId(sample_id)}
+        existing: Set[Any] = set()
+        for collection, selected in ((db.samples, [i for i in ids if i >= 0]), (db.query_samples, [i for i in ids if i < 0])):
+            if selected:
+                existing.update(document["sample_id"] for document in collection.find({"sample_id": {"$in": selected}}, {"sample_id": 1, "_id": 0}))
+        return existing
+
+    def _retireAndDeleteOrphanedBinary(self, file_id, stale_sample_ids: List[Any]) -> bool:
+        """Take the samples that are gone off a binary, and delete it if that leaves none on it,
+        unless a sample has been linked to it since it was read. True when it was deleted."""
+        if stale_sample_ids:
+            self._getBinaryFiles().update_one({"_id": file_id}, {"$pullAll": {"metadata.sample_ids": stale_sample_ids}})
+        # retired as in _releaseBinaryFile, and also when a release cleared the hash already and died
+        # before deleting: no submission can link to such a file any more
+        if self._getBinaryFiles().find_one_and_update({"_id": file_id, "metadata.sample_ids": []}, {"$set": {"metadata.sha256": None}}) is None:
+            return False
+        self._getBinaries().delete(file_id)
+        return True
+
     def recomputeFamilyStats(self, progress_reporter=None) -> Dict[str, Any]:
         """Set every family's counters from the samples and functions that exist (#151).
 
@@ -1795,12 +2079,22 @@ class MongoDbStorage(StorageInterface):
         functions_by_family: Dict[int, int] = {}
         for row in db.functions.aggregate([{"$group": {"_id": "$family_id", "num_functions": {"$sum": 1}}}]):
             functions_by_family[row["_id"]] = row["num_functions"]
-        report: Dict[str, Any] = {"num_families": 0, "num_families_corrected": 0, "num_families_created": 0, "corrections": {}}
+        report: Dict[str, Any] = {"num_families": 0, "num_families_corrected": 0, "num_families_created": 0, "num_families_merged": 0, "corrections": {}}
         known_family_ids = {document["family_id"] for document in db.families.find({}, {"family_id": 1, "_id": 0})}
-        for family_id, row in samples_by_family.items():
-            if family_id not in known_family_ids:
-                self._ensureFamilyDocument(family_id, str(row.get("family") or ""))
+        for family_id, row in list(samples_by_family.items()):
+            if family_id in known_family_ids:
+                continue
+            filed_family_id = self._ensureFamilyDocument(family_id, str(row.get("family") or ""))
+            if filed_family_id == family_id:
                 report["num_families_created"] += 1
+                continue
+            # its name is another family's, which its samples and functions are filed under now
+            report["num_families_merged"] += 1
+            del samples_by_family[family_id]
+            merged_into = samples_by_family.setdefault(filed_family_id, {"num_samples": 0, "num_library_samples": 0})
+            merged_into["num_samples"] += row["num_samples"]
+            merged_into["num_library_samples"] += row["num_library_samples"]
+            functions_by_family[filed_family_id] = functions_by_family.get(filed_family_id, 0) + functions_by_family.pop(family_id, 0)
         # a counter is only replaced while it still holds what was read next to the aggregate:
         # a concurrent ingest, move or deletion that incremented it in between fails the filter,
         # and the family is aggregated again. Increments landing after the write are consistent
@@ -1940,8 +2234,24 @@ class MongoDbStorage(StorageInterface):
         self._bumpOtherLabelsVersion()
         self._ensureIndexAndUnknownFamily()
 
+    # sha256 values per $in query: 64 characters each keeps a query well below the 16 MB BSON limit
+    _PRESENT_SHA256S_CHUNK = 10000
+
+    def getPresentSha256s(self, sha256s: Iterable[str]) -> Set[str]:
+        # only what can be a sha256: anything else matches no sample, and a long one would take the
+        # $in query beyond the 16 MB BSON limit
+        candidates = list({sha256 for sha256 in sha256s if isSha256(sha256)})
+        present = set()
+        for start in range(0, len(candidates), self._PRESENT_SHA256S_CHUNK):
+            chunk = candidates[start : start + self._PRESENT_SHA256S_CHUNK]
+            present.update(document["sha256"] for document in self._getDb().samples.find({"sha256": {"$in": chunk}}, {"_id": 0, "sha256": 1}))
+        return present
+
     def getSampleBySha256(self, sha256: str, is_query=False) -> Optional["SampleEntry"]:
         target_sample = None
+        if not isinstance(sha256, str):
+            # an object would be read as a query operator
+            return None
         if is_query:
             report_dict = self._getDb().query_samples.find_one({"sha256": sha256})
         else:
@@ -1990,7 +2300,7 @@ class MongoDbStorage(StorageInterface):
             self._getDb().functions.bulk_write(label_updates, ordered=False)
             self._bumpOtherLabelsVersion()
 
-    def addSmdaReport(self, smda_report: "SmdaReport", isQuery=False) -> Optional["SampleEntry"]:
+    def addSmdaReport(self, smda_report: "SmdaReport", isQuery=False, sha256_verified=False) -> Optional["SampleEntry"]:
         assert smda_report.sha256 is not None
         sample_entry = None
         if isQuery:
@@ -2010,13 +2320,23 @@ class MongoDbStorage(StorageInterface):
             self._dbInsertMany("query_functions", function_dicts)
         else:
             if not self.getSampleBySha256(smda_report.sha256):
-                family_id = self.addFamily(smda_report.family or "")
-                sample_entry = SampleEntry(smda_report, sample_id=self._useCounter("samples"), family_id=family_id)
+                family_id, is_family_created = self.ensureFamily(smda_report.family or "")
+                sample_entry = SampleEntry(smda_report, sample_id=self._useCounter("samples"), family_id=family_id, sha256_verified=sha256_verified)
                 # its hashes are computed right here, by the running smda and picblocks
-                self._dbInsert("samples", {**sample_entry.toDict(), "pichash_smda_version": SmdaConfig().VERSION, "picblockhash_version": PICBLOCKS_VERSION})
-                self._insertSmdaExtras(sample_entry.sample_id, SampleEntry.smdaExtrasOf(smda_report))
-                function_ids = self._useCounterBulk("functions", smda_report.num_functions)
+                if not self._insertSampleDocument({**sample_entry.toDict(), "pichash_smda_version": SmdaConfig().VERSION, "picblockhash_version": PICBLOCKS_VERSION}):
+                    # another writer stored the same binary since the lookup above. Nothing but the
+                    # family can have been written yet: one created here for this sample goes again
+                    LOGGER.warning("Sample %s was stored by another writer meanwhile, skipping.", smda_report.sha256)
+                    if is_family_created:
+                        self.discardImportedFamily(family_id)
+                    return None
+                function_ids = []
                 try:
+                    # filed: the family must still have its document, which a failed import may have
+                    # removed since addFamily (#299); its functions follow the family it is filed under
+                    sample_entry.family_id = family_id = self._ensureFamilyDocument(family_id, smda_report.family or "")
+                    self._insertSmdaExtras(sample_entry.sample_id, SampleEntry.smdaExtrasOf(smda_report))
+                    function_ids = self._useCounterBulk("functions", smda_report.num_functions)
                     function_dicts = []
                     for function_id, smda_function in zip(function_ids, smda_report.getFunctions()):
                         function_dicts.append(self._getFunctionDocument(sample_entry, smda_function, function_id))
@@ -2024,15 +2344,22 @@ class MongoDbStorage(StorageInterface):
                     self._dbInsertMany("functions", function_dicts)
                     self._bumpOtherLabelsVersionFor(function_dicts)
                 except Exception:
-                    # a sample whose functions could not all be written would stay without them, and
+                    # a sample whose family, extras or functions could not all be written would stay
+                    # without them, and
                     # every resubmission of the report would be answered that it exists already
                     self._discardFunctions(function_ids)
+                    self._deleteSmdaExtras(sample_entry.sample_id)
                     self._getDb().samples.delete_one({"sample_id": sample_entry.sample_id})
                     raise
                 self._addToPicBlockHashIndex(function_dicts)
                 self._addToPicHashCounts(function_dicts)
                 self._recordFunctionRange(sample_entry.sample_id, [document["function_id"] for document in function_dicts])
-                self._updateFamilyStats(family_id, +1, sample_entry.statistics["num_functions"], int(sample_entry.is_library))
+                # the functions stored, as deleteSample counts them: the report's statistics are its own claim
+                self._updateFamilyStats(family_id, +1, len(function_dicts), int(sample_entry.is_library))
+                # only once its functions are all written: finishing the sample earlier would record
+                # it as hashed and drop disassembly that is still to be hashed
+                pending = {"smda_version": SmdaConfig().VERSION, "shingler_revision": MINHASH_SHINGLER_REVISION}
+                self._getDb().samples.update_one({"sample_id": sample_entry.sample_id}, {"$set": {"minhash_pending": pending}})
                 self._updateDbState()
             else:
                 LOGGER.warning("Sample %s already existed, skipping.", smda_report.sha256)
@@ -2042,12 +2369,32 @@ class MongoDbStorage(StorageInterface):
         if not self.getSampleBySha256(sample_entry.sha256):
             sample_id = self._useCounter("samples")
             sample_entry.sample_id = sample_id
-            self._dbInsert("samples", sample_entry.toDict())
-            self._ensureFamilyDocument(sample_entry.family_id, sample_entry.family)
-            self._updateFamilyStats(sample_entry.family_id, +1, sample_entry.statistics["num_functions"], int(sample_entry.is_library))
-            self._updateDbState()
+            # whatever the export says: this instance has never seen the sample's bytes (#270)
+            sample_entry.sha256_verified = False
+            if not self._insertSampleDocument(sample_entry.toDict()):
+                LOGGER.warning("Sample %s was stored by another writer meanwhile, skipping.", sample_entry.sha256)
+                return None
+            # the caller learns of the sample only once this returns, so one that fails after the
+            # insert - a family counter that overflows, say - is removed here, or it would stay. Its
+            # functions are counted as they are imported, not by the statistics the export states
+            is_counted = False
+            try:
+                sample_entry.family_id = self._ensureFamilyDocument(sample_entry.family_id, sample_entry.family)
+                self._updateFamilyStats(sample_entry.family_id, +1, 0, int(sample_entry.is_library))
+                is_counted = True
+                self._updateDbState()
+            except Exception:
+                try:
+                    if is_counted:
+                        self.discardImportedSample(sample_entry)
+                    else:
+                        self._getDb().samples.delete_one({"sample_id": sample_id, "sha256": sample_entry.sha256})
+                except Exception:
+                    LOGGER.exception("Could not remove sample %s, whose import failed.", sample_entry.sha256)
+                raise
             return sample_entry
-        # the entry still carries the id it had in the export, which here may well be another sample's
+        # not this entry's sample: the entry still carries the id it had in the export, which here may
+        # well be another sample's, so the caller must not attach the entry's functions to its sample_id
         LOGGER.warning("Sample %s already existed, skipping.", sample_entry.sha256)
         return None
 
@@ -2059,15 +2406,9 @@ class MongoDbStorage(StorageInterface):
         # add function to regular storage
         function_dict = function_entry.toDict()
         self._encodeFunction(function_dict)
-        try:
-            self._insertXcfgDocuments([function_dict])
-            self._dbInsert("functions", function_dict)
-            self._bumpOtherLabelsVersionFor([function_dict])
-        except Exception:
-            self._discardFunctions([function_entry.function_id])
-            raise
+        self._insertAndCountFunctions([function_dict], lambda: self._dbInsert("functions", function_dict))
+        self._bumpOtherLabelsVersionFor([function_dict])
         self._addToPicBlockHashIndex([function_dict])
-        self._addToPicHashCounts([function_dict])
         self._recordFunctionRange(function_entry.sample_id, [function_entry.function_id])
         self._updateDbState()
         return function_entry
@@ -2084,16 +2425,9 @@ class MongoDbStorage(StorageInterface):
             function_dict = function_entry.toDict()
             self._encodeFunction(function_dict)
             functions_as_dicts.append(function_dict)
-        try:
-            self._insertXcfgDocuments(functions_as_dicts)
-            self._dbInsertMany("functions", functions_as_dicts)
-            self._bumpOtherLabelsVersionFor(functions_as_dicts)
-        except Exception:
-            # none of them, rather than the ones before the document that failed
-            self._discardFunctions(function_ids)
-            raise
+        self._insertAndCountFunctions(functions_as_dicts, lambda: self._dbInsertMany("functions", functions_as_dicts))
+        self._bumpOtherLabelsVersionFor(functions_as_dicts)
         self._addToPicBlockHashIndex(functions_as_dicts)
-        self._addToPicHashCounts(functions_as_dicts)
         # as addSmdaReport does: without a range, a shortlisted match never attributes these
         # functions to their sample, and their minhash matches are dropped
         function_ids_by_sample: Dict[int, List[int]] = {}
@@ -2104,6 +2438,77 @@ class MongoDbStorage(StorageInterface):
         # the range lookup is cached per db state: one built while these were being written must not outlive them
         self._updateDbState()
         return function_entries
+
+    def _insertAndCountFunctions(self, function_dicts: List[Dict], insert_functions: Callable[[], Any]) -> None:
+        """Store imported functions with insert_functions, then count them: their pichashes, and their
+        families' function counters.
+
+        discardImportedSample takes both counts of the functions it finds stored out again, so every
+        function it can find has to be counted in both by then. An insert that fails removes what it
+        wrote; should that fail as well, or the pichash counting itself, functions may be stored
+        without their pichashes being counted, and the count index is marked incomplete instead: the
+        discard then leaves the counts alone, and rebuildPicHashCountIndex counts what is stored.
+        Functions whose pichashes could not be counted are removed again as well, since no family has
+        counted them yet, and the discard would take them off their family all the same. A family
+        counter that fails - one that would overflow, say - takes back the functions with their
+        pichash counts, so that the discard finds none of them, and once they are gone the families
+        counted before it. Should removing the functions fail, those families stay raised for the
+        discard to take off what it finds, and the count index is marked incomplete.
+        """
+        function_ids = [function_dict["function_id"] for function_dict in function_dicts]
+        may_be_uncounted = True
+        is_stored = False
+        try:
+            try:
+                self._insertXcfgDocuments(function_dicts)
+                insert_functions()
+            except Exception:
+                # none of them, rather than the ones before the document that failed
+                self._discardFunctions(function_ids)
+                may_be_uncounted = False
+                raise
+            is_stored = True
+            self._addToPicHashCounts(function_dicts)
+            may_be_uncounted = False
+        except Exception:
+            if may_be_uncounted:
+                self._markPicHashCountsUntrusted()
+            if is_stored:
+                # their families are not counted yet, so the discard must not find them
+                try:
+                    self._discardFunctions(function_ids)
+                except Exception:
+                    LOGGER.exception("Could not remove the functions of a failed import, their families may be counted short until recomputed.")
+            raise
+        counted_families = []
+        try:
+            for family_id, num_functions in Counter(function_dict["family_id"] for function_dict in function_dicts).items():
+                self._updateFamilyStats(family_id, 0, num_functions, 0)
+                counted_families.append((family_id, num_functions))
+        except Exception:
+            # the functions go first: only once none of them is left for the discard to find may the
+            # families counted so far be taken back, or the discard would take them off a second time
+            try:
+                self._subtractPicHashCounts(function_dicts)
+                self._discardFunctions(function_ids)
+            except Exception:
+                # stored, or counted, without the other: only a rebuild can tell. The families counted
+                # so far stay raised, for the discard to take off what it finds of theirs
+                LOGGER.exception("Could not remove the functions of a failed import, their pichash counts are left to a rebuild.")
+                self._markPicHashCountsUntrusted()
+            else:
+                for family_id, num_functions in counted_families:
+                    try:
+                        self._updateFamilyStats(family_id, 0, -num_functions, 0)
+                    except Exception:
+                        LOGGER.exception("Could not take the functions of a failed import off family %d.", family_id)
+            raise
+
+    def _markPicHashCountsUntrusted(self) -> None:
+        try:
+            self._setPicHashCountIndexComplete(False)
+        except Exception:
+            LOGGER.exception("Could not mark the pichash counts incomplete, the imported functions may be stored uncounted.")
 
     def _discardFunctions(self, function_ids: Iterable[int]) -> None:
         """Remove what a failed insert of these functions may have written before it failed."""
@@ -2119,24 +2524,78 @@ class MongoDbStorage(StorageInterface):
         # carries the id it had elsewhere, which here may well be another sample's
         if self._getDb().samples.find_one({"sample_id": sample_id, "sha256": sample_entry.sha256}, {"_id": 1}) is None:
             return
-        # the picblockhash index is read from the functions, so before they go, as in deleteSample
+        # the indexes are read from the functions, so before they go, as in deleteSample: the band
+        # entries - pulling those a failed addMinHashes never pushed changes nothing - the
+        # picblockhash index, and the pichash counts, taken out at most once. The import counts its
+        # functions right after the insert, and marks the count index incomplete where they may not
+        # be (_insertAndCountFunctions), so every function found here was counted or is not taken
+        # out. An import writes sample by sample, so one that fails later takes back samples whose
+        # functions were stored and counted
+        function_minhashes = self._getFunctionMinHashesBySampleId(sample_id)
+        self._pullBandEntries(function_minhashes)
         self._removeSampleFromPicBlockHashIndex(sample_id)
-        self._discardFunctions([document["function_id"] for document in self._getDb().functions.find({"sample_id": sample_id}, {"function_id": 1, "_id": 0})])
-        if self._getDb().samples.delete_one({"sample_id": sample_id, "sha256": sample_entry.sha256}).deleted_count:
-            # the mirror of importSampleEntry's increment; the family stays, since it may have been
-            # there before the import, with actors of its own
-            self._updateFamilyStats(sample_entry.family_id, -1, -sample_entry.statistics["num_functions"], -int(sample_entry.is_library))
+        claim = self._getDb().samples.update_one(
+            {"sample_id": sample_id, "sha256": sample_entry.sha256, "pichash_counts_removed": {"$ne": True}}, {"$set": {"pichash_counts_removed": True}}
+        )
+        if claim.modified_count:
+            self._removeSampleFromPicHashCounts(sample_id)
+        # and its function ranges: left behind, they would attribute the function ids to a sample
+        # that is gone
+        self._getDb()[self._FUNCTION_RANGE_COLLECTION].delete_many({"sample_id": sample_id})
+        function_ids = [function_minhash["function_id"] for function_minhash in function_minhashes]
+        self._discardFunctions(function_ids)
+        num_samples_deleted = self._getDb().samples.delete_one({"sample_id": sample_id, "sha256": sample_entry.sha256}).deleted_count
+        if num_samples_deleted or function_ids:
+            # the mirror of the increments of importSampleEntry and of the functions as they were stored
+            # (not of its statistics); the family stays, since it may have been there before the import,
+            # with actors of its own
+            self._updateFamilyStats(sample_entry.family_id, -num_samples_deleted, -len(function_ids), -num_samples_deleted * int(sample_entry.is_library))
         self._updateDbState()
 
-    def getFunctionsBySampleId(self, sample_id: int) -> Optional[List["FunctionEntry"]]:
+    def discardImportedFamily(self, family_id: int) -> bool:
+        if family_id == 0 or self._getDb().samples.find_one({"family_id": family_id}, {"_id": 1}) is not None:
+            return False
+        family_document = self._getDb().families.find_one_and_delete({"family_id": family_id, "num_samples": {"$lte": 0}})
+        if family_document is None:
+            return False
+        # Another writer may have filed a sample under the family since the lookup above. One that
+        # did so before the lookup below is found by it, and one after it has filed by the time it
+        # ensures the family document itself, as every writer does: either way the document is created
+        # again. Its counters may then miss that writer's sample until recomputeFamilyStats runs.
+        if self._getDb().samples.find_one({"family_id": family_id}, {"_id": 1}) is not None:
+            self._ensureFamilyDocument(family_id, family_document["family_name"])
+            return False
+        self._updateDbState()
+        return True
+
+    def getFunctionsBySampleId(self, sample_id: int, with_xcfg: bool = True) -> Optional[List["FunctionEntry"]]:
         if not self.isSampleId(sample_id):
             return None
+        # inline `_xcfg` of pre-migration documents is left out along with the separate blobs
+        projection = {"_id": 0} if with_xcfg else {"_id": 0, "_xcfg": 0}
         if sample_id < 0:
-            function_dicts = list(self._getDb().query_functions.find({"sample_id": sample_id}, {"_id": 0}))
+            function_dicts = list(self._getDb().query_functions.find({"sample_id": sample_id}, projection))
         else:
-            function_dicts = list(self._getDb().functions.find({"sample_id": sample_id}, {"_id": 0}))
+            function_dicts = list(self._getDb().functions.find({"sample_id": sample_id}, projection))
+        return self._toFunctionEntries(function_dicts, with_xcfg)
+
+    def getFunctionsBySampleIdInBatches(self, sample_id: int, batch_size: int = 1000) -> Iterator[List["FunctionEntry"]]:
+        if not self.isSampleId(sample_id):
+            return
+        collection = self._getDb().query_functions if sample_id < 0 else self._getDb().functions
+        function_dicts = []
+        for function_dict in collection.find({"sample_id": sample_id}, {"_id": 0}, batch_size=batch_size):
+            function_dicts.append(function_dict)
+            if len(function_dicts) >= batch_size:
+                yield self._toFunctionEntries(function_dicts)
+                function_dicts = []
+        if function_dicts:
+            yield self._toFunctionEntries(function_dicts)
+
+    def _toFunctionEntries(self, function_dicts: List[Dict], with_xcfg: bool = True) -> List["FunctionEntry"]:
         functions = []
-        self._attachXcfgBlobs(function_dicts)
+        if with_xcfg:
+            self._attachXcfgBlobs(function_dicts)
         for f in function_dicts:
             self._decodeFunction(f)
             functions.append(FunctionEntry.fromDict(f))
@@ -2147,16 +2606,6 @@ class MongoDbStorage(StorageInterface):
         if sample_id < 0:
             return list(self._getDb().query_functions.find({"sample_id": sample_id}, field_selection))
         return list(self._getDb().functions.find({"sample_id": sample_id}, field_selection))
-
-    def _getMinHashFromStorage(self, function_document: Dict[str, Any]) -> Optional["MinHash"]:
-        minhash_hex = function_document.get("minhash")
-        if not minhash_hex:
-            return None
-        return MinHash(
-            function_id=function_document["function_id"],
-            minhash_bytes=bytes.fromhex(minhash_hex),
-            minhash_bits=self._minhash_config.MINHASH_SIGNATURE_BITS,
-        )
 
     def getFunctionIdsBySampleId(self, sample_id: int) -> Optional[List["int"]]:
         function_ids = None
@@ -2209,7 +2658,8 @@ class MongoDbStorage(StorageInterface):
         self._decodePichash(query_result, delete_old=False)
         encoded_pichash = query_result["_pichash"]
         decoded_pichash = query_result["pichash"]
-        if decoded_pichash is None:
+        # 0 is what a function without a PicHash is stored with (FunctionEntry), not a hash it shares
+        if not decoded_pichash:
             return None
 
         sample_and_function_ids = set(
@@ -2224,15 +2674,19 @@ class MongoDbStorage(StorageInterface):
     def getPicHashMatchesByFunctionIds(self, function_ids: List[int]) -> Dict[int, Set[Tuple[int, int, int]]]:
         # internal format!
         pichash_raw = self._getDb().functions.find({"function_id": {"$in": function_ids}}, {"_pichash": 1, "_id": 0})
-        pichashes_list = list(pichash_raw)  # broken? TODO
+        pichashes_list = list(pichash_raw)
         pichashes = {}
         encoded_to_decoded = {}
         for pichash in pichashes_list:
-            # TODO what happens if pichash does not exist??
+            # a function document without one has no pichash to match, as in the single-id lookup
+            if "_pichash" not in pichash:
+                continue
             self._decodePichash(pichash, delete_old=False)
             encoded_pichash = pichash["_pichash"]
             decoded_pichash = pichash["pichash"]
-            if decoded_pichash in pichashes:
+            # 0 is what a function without a PicHash is stored with: matching it would pair every
+            # such function with every other one as an exact match, as MemoryStorage never does
+            if not decoded_pichash or decoded_pichash in pichashes:
                 continue
             pichashes[decoded_pichash] = set()
             encoded_to_decoded[encoded_pichash] = decoded_pichash
@@ -2287,13 +2741,20 @@ class MongoDbStorage(StorageInterface):
     def isFamilyId(self, family_id: int) -> bool:
         return bool(self._getDb().families.find_one({"family_id": family_id}))
 
-    def addMinHash(self, minhash: "MinHash") -> bool:
+    @staticmethod
+    def _minHashUpdate(minhash: "MinHash", keep_composition: bool) -> Dict[str, Any]:
+        """the fields addMinHash(es) sets on the function's document"""
+        update: Dict[str, Any] = {"minhash": minhash.getMinHash().hex()}
+        if not keep_composition:
+            update["minhash_shingle_composition"] = minhash.getComposition()
+        return {"$set": update}
+
+    def addMinHash(self, minhash: "MinHash", keep_composition: bool = False) -> bool:
         if minhash.function_id is None:
             return False
         is_query_function = minhash.function_id < 0
         collection = self._getDb().query_functions if is_query_function else self._getDb().functions
-        set_command = {"$set": {"minhash": minhash.getMinHash().hex(), "minhash_shingle_composition": minhash.getComposition()}}
-        if collection.find_one_and_update({"function_id": minhash.function_id}, set_command) is None:
+        if collection.find_one_and_update({"function_id": minhash.function_id}, self._minHashUpdate(minhash, keep_composition)) is None:
             LOGGER.warning("addMinHash() - no function with id %d, skipping its minhash.", minhash.function_id)
             return False
         # query functions are not indexed into bands, they are only ever used as query input
@@ -2301,7 +2762,7 @@ class MongoDbStorage(StorageInterface):
             self._addMinHashToBands(minhash)
         return True
 
-    def addMinHashes(self, minhashes: List["MinHash"]) -> None:
+    def addMinHashes(self, minhashes: List["MinHash"], keep_composition: bool = False) -> None:
         if not minhashes:
             return
         for is_query_function in (False, True):
@@ -2310,17 +2771,24 @@ class MongoDbStorage(StorageInterface):
                 continue
             collection = self._getDb().query_functions if is_query_function else self._getDb().functions
             function_ids = [minhash.function_id for minhash in relevant_minhashes]
-            existing_ids = set(collection.distinct("function_id", {"function_id": {"$in": function_ids}}))
-            function_updates = []
+            # looked up a slice at a time: the ids of an import of a million functions, as query
+            # and as answer, would each exceed MongoDB's 16 MB document limit
+            existing_ids = set()
+            for offset in range(0, len(function_ids), self._MINHASH_UPDATE_BATCH):
+                existing_ids.update(collection.distinct("function_id", {"function_id": {"$in": function_ids[offset : offset + self._MINHASH_UPDATE_BATCH]}}))
             stored_minhashes = []
             for minhash in relevant_minhashes:
                 if minhash.function_id not in existing_ids:
                     LOGGER.warning("addMinHashes() - no function with id %d, skipping its minhash.", minhash.function_id)
                     continue
-                set_command = {"$set": {"minhash": minhash.getMinHash().hex(), "minhash_shingle_composition": minhash.getComposition()}}
-                function_updates.append(UpdateOne({"function_id": minhash.function_id}, set_command))
                 stored_minhashes.append(minhash)
-            if function_updates:
+            # the updates built and written a slice at a time: those of an import's every function
+            # held about 0.6 kB each at once
+            for offset in range(0, len(stored_minhashes), self._MINHASH_UPDATE_BATCH):
+                function_updates = [
+                    UpdateOne({"function_id": minhash.function_id}, self._minHashUpdate(minhash, keep_composition))
+                    for minhash in stored_minhashes[offset : offset + self._MINHASH_UPDATE_BATCH]
+                ]
                 collection.bulk_write(function_updates, ordered=False)
             if stored_minhashes and not is_query_function:
                 self._addMinHashesToBands(stored_minhashes)
@@ -2331,14 +2799,26 @@ class MongoDbStorage(StorageInterface):
         self._addMinHashesToBands([minhash])
 
     def _addMinHashesToBands(self, minhashes: List["MinHash"]) -> None:
-        band_hashes = {number: {} for number in range(self._storage_config.STORAGE_NUM_BANDS)}
-        for minhash in minhashes:
-            if minhash.hasMinHash():
-                for band_number, band_hash in self.getBandHashesForMinHash(minhash).items():
-                    if band_hash not in band_hashes[band_number]:
-                        band_hashes[band_number][band_hash] = []
-                    band_hashes[band_number][band_hash].append(minhash.function_id)
-        self._updateBands(band_hashes)
+        hashed = [minhash for minhash in minhashes if minhash.hasMinHash()]
+        if not hashed:
+            return
+        # every band hash of every minhash in one matrix, then the posting lists of one band at a time:
+        # those of all bands at once held about 1.3 kB per function, which made banding an import of
+        # 210,000 functions with distinct minhashes peak at 1.8 GB. The updates are the same either way
+        band_numbers = list(self.getBandHashesForMinHash(hashed[0]))
+        band_hash_matrix = np.empty((len(hashed), len(band_numbers)), dtype=np.int64)
+        for row, minhash in enumerate(hashed):
+            band_hash_matrix[row] = list(self.getBandHashesForMinHash(minhash).values())
+        function_ids = [minhash.function_id for minhash in hashed]
+        for column, band_number in enumerate(band_numbers):
+            band_data = {}
+            for band_hash, function_id in zip(band_hash_matrix[:, column].tolist(), function_ids):
+                band_data.setdefault(band_hash, []).append(function_id)
+            # and their updates a slice of band hashes at a time; each hash is written whole, by one update
+            band_items = list(band_data.items())
+            del band_data
+            for offset in range(0, len(band_items), self._MINHASH_UPDATE_BATCH):
+                self._updateBands({band_number: dict(band_items[offset : offset + self._MINHASH_UPDATE_BATCH])})
 
     # a band document whose posting list is empty (or missing) holds nothing a candidate
     # lookup could find; it is residue, not index (#149)
@@ -2347,6 +2827,33 @@ class MongoDbStorage(StorageInterface):
     def _bandBucketSize(self) -> int:
         """How many postings one band document may hold, or 0 for the single-document shape."""
         return max(0, int(getattr(self._storage_config, "STORAGE_BAND_BUCKET_SIZE", 0) or 0))
+
+    # what mongod answers a $push that would take a document past 16 MiB: 17419 ("Resulting document
+    # after update is larger than 16777216"), 10334 (BSONObjectTooLarge) on some versions
+    _DOCUMENT_FULL_CODES = (10334, 17419)
+
+    @classmethod
+    def _isFullBandDocumentError(cls, error: BulkWriteError) -> bool:
+        """Whether every write the bulk refused was refused for growing a document past the cap."""
+        write_errors = error.details.get("writeErrors", [])
+        return bool(write_errors) and not error.details.get("writeConcernErrors") and all(write_error.get("code") in cls._DOCUMENT_FULL_CODES for write_error in write_errors)
+
+    def _dropPostingsForFullBandDocuments(self, band_number: int, error: BulkWriteError) -> None:
+        """Leave out the postings of band hashes whose single document is full, and say so.
+
+        Under STORAGE_BAND_BUCKET_SIZE = 0 a band hash is one document, which takes no further posting
+        once it nears MongoDB's 16 MiB cap - about 1.35 million function ids. Copies of one function
+        share all their band hashes, so submitting a function over and over fills its documents. The
+        bulk is unordered, so every other posting of the batch is in and only the refused ones (and
+        their df) are missing. Raising here instead failed the sample at the first full band and
+        skipped every band after it, for all of its functions, and the job's retry - finding the
+        minhashes already stored - then stamped the sample as indexed. STORAGE_BAND_BUCKET_SIZE lifts
+        the cap.
+        """
+        full_hashes = [write_error.get("op", {}).get("q", {}).get("band_hash") for write_error in error.details["writeErrors"]]
+        message = "Band %d: %d band hash(es) at the 16 MiB document cap take no further postings; set STORAGE_BAND_BUCKET_SIZE to split them." % (band_number, len(full_hashes))
+        self._dbLogError(message, details={"band_number": band_number, "band_hashes": full_hashes[:100]})
+        LOGGER.warning("%s Hashes: %s", message, full_hashes[:10])
 
     def _updateBands(self, band_hashes: Dict[int, Dict[int, List[int]]], method="push") -> int:
         if method not in ["push", "pull"]:
@@ -2370,7 +2877,12 @@ class MongoDbStorage(StorageInterface):
                     band_updates.append(UpdateMany({"band_hash": band_hash}, {"$pull": {"function_ids": {"$in": function_ids}}}))
             if band_updates:
                 collection = self._getDb()["band_%d" % band_number]
-                collection.bulk_write(band_updates, ordered=False)
+                try:
+                    collection.bulk_write(band_updates, ordered=False)
+                except BulkWriteError as error:
+                    if method != "push" or not self._isFullBandDocumentError(error):
+                        raise
+                    self._dropPostingsForFullBandDocuments(band_number, error)
                 if method == "pull":
                     # a posting list the pull emptied is removed, not kept as a tombstone; scoped to
                     # the hashes just touched, so it is one indexed delete per band (#149)
@@ -2529,7 +3041,7 @@ class MongoDbStorage(StorageInterface):
             removed += self._getDb()["band_%d" % band_number].delete_many(residue).deleted_count
         return removed
 
-    def _collectBandHashTargets(self, function_id_to_minhash: Dict[int, "MinHash"]):
+    def _collectBandHashTargets(self, function_id_to_minhash: Dict[int, "MinHash"], skips: Optional[BandDfSkips] = None):
         """band_number -> set(band_hash) to query, and band_number -> band_hash -> query function_ids."""
         target_band_hashes_per_band = {band_number: set() for band_number in range(self._storage_config.STORAGE_NUM_BANDS)}
         band_hash_to_function_ids = {band_number: {} for band_number in range(self._storage_config.STORAGE_NUM_BANDS)}
@@ -2537,6 +3049,8 @@ class MongoDbStorage(StorageInterface):
             if not minhash.hasMinHash():
                 continue
             band_hashes = self.getBandHashesForMinHash(minhash)
+            if skips is not None:
+                skips.addLookups(function_id, len(band_hashes))
             for band_number, band_hash in sorted(band_hashes.items()):
                 target_band_hashes_per_band[band_number].add(band_hash)
                 if band_hash not in band_hash_to_function_ids[band_number]:
@@ -2557,7 +3071,9 @@ class MongoDbStorage(StorageInterface):
             raise ValueError(f"band_df_cutoff ({band_df_cutoff}) must not exceed STORAGE_BAND_BUCKET_SIZE ({bucket_size}).")
         return band_df_cutoff
 
-    def _bandLookupPipeline(self, band_hashes: List[int], band_df_cutoff: Optional[int] = None, df_index_complete: Optional[bool] = None) -> List[Dict[str, Any]]:
+    def _bandLookupPipeline(
+        self, band_hashes: List[int], band_df_cutoff: Optional[int] = None, df_index_complete: Optional[bool] = None, skipped_from: Optional[str] = None
+    ) -> List[Dict[str, Any]]:
         """Aggregation returning the wanted band documents, dropping over-long posting lists.
 
         The cutoff is applied server-side rather than after the fetch on purpose: the cost of a
@@ -2565,6 +3081,11 @@ class MongoDbStorage(StorageInterface):
         millions of entries, so a client-side check would pay almost the whole price before
         discarding it. `df_index_complete` passes in the flag a caller already read, so a lookup
         over all bands reads the settings document once rather than once per band.
+
+        With `skipped_from` (the band collection's name) and the df index trusted, the hashes the
+        cutoff skips come back as well, as {band_hash, df} without a posting list (#201): a
+        $unionWith in the same command, answered from the (band_hash, df) index entries alone, so
+        no skipped band document is read and no extra round trip is made.
         """
         cutoff = self._bandDfCutoff(band_df_cutoff)
         if cutoff <= 0:
@@ -2579,7 +3100,12 @@ class MongoDbStorage(StorageInterface):
             # no bucket predicate here: with one, mongod prefers the (band_hash, bucket) index and
             # reads every over-cutoff bucket 0 before discarding it. _bandLookupHits drops the stray
             # upper bucket a df could admit instead.
-            return [{"$match": {"band_hash": {"$in": band_hashes}, "df": {"$lte": cutoff}}}]
+            pipeline: List[Dict[str, Any]] = [{"$match": {"band_hash": {"$in": band_hashes}, "df": {"$lte": cutoff}}}]
+            if skipped_from is not None:
+                # band_hash and df only, so the scan is covered: an over-cutoff posting list stays unread
+                skipped = [{"$match": {"band_hash": {"$in": band_hashes}, "df": {"$gt": cutoff}}}, {"$project": {"_id": 0, "band_hash": 1, "df": 1}}]
+                pipeline.append({"$unionWith": {"coll": skipped_from, "pipeline": skipped}})
+            return pipeline
         # no trustworthy df yet: fall back to measuring the list, which is correct but only
         # saves the transfer, not the read
         # Only bucket 0 is measured. Under bucketing a hash over the cutoff is split, and each of
@@ -2608,8 +3134,12 @@ class MongoDbStorage(StorageInterface):
         df_index_complete = cutoff > 0 and self.isBandDfIndexComplete()
         return cutoff, df_index_complete, bool(self._bandBucketSize()) and df_index_complete
 
-    def _bandLookupHits(self, band_number: int, band_hashes: List[int], plan: Tuple[int, bool, bool]):
+    def _bandLookupHits(self, band_number: int, band_hashes: List[int], plan: Tuple[int, bool, bool], on_skipped=None):
         """The band documents a candidate lookup reads: every posting of every hash the cutoff admits.
+
+        `on_skipped(band_hash, df)`, when given, is called once for each wanted hash the cutoff
+        skipped (#201); that needs the df index, without which the lookup cannot tell a skipped
+        hash from one the corpus does not hold, and nothing is reported.
 
         The df-indexed pipeline matches bucket 0 alone. For a hash that never spilled that is all
         of it, and a hash that spilled has a df the cutoff rejects - unless pulls shrank it back
@@ -2621,7 +3151,17 @@ class MongoDbStorage(StorageInterface):
         cutoff, df_index_complete, bucket_zero_only = plan
         collection = self._getDb()["band_%d" % band_number]
         shrunk = []
-        for hit in collection.aggregate(self._bandLookupPipeline(band_hashes, cutoff, df_index_complete)):
+        count_skipped = on_skipped is not None and cutoff > 0 and df_index_complete
+        skipped_from = collection.name if count_skipped else None
+        skipped = set()
+        for hit in collection.aggregate(self._bandLookupPipeline(band_hashes, cutoff, df_index_complete, skipped_from=skipped_from)):
+            # only the $unionWith returns a df over the cutoff, and never with a posting list
+            if count_skipped and (hit.get("df") or 0) > cutoff and "function_ids" not in hit:
+                # once per hash, should a stray df on an upper bucket match as well
+                if hit["band_hash"] not in skipped:
+                    skipped.add(hit["band_hash"])
+                    on_skipped(hit["band_hash"], hit["df"])
+                continue
             if bucket_zero_only and (hit.get("bucket") or 0) != 0:
                 # df belongs on bucket 0 alone; one found on a bucket above it - only switching
                 # bucketing back off, which is unsupported, stamps one - must not admit that bucket
@@ -2632,7 +3172,20 @@ class MongoDbStorage(StorageInterface):
         if shrunk:
             yield from collection.find({"band_hash": {"$in": shrunk}, "bucket": {"$gt": 0}}, {"_id": 0, "band_hash": 1, "function_ids": 1})
 
-    def _getCandidatesForMinHashesNumpy(self, function_id_to_minhash: Dict[int, "MinHash"], band_matches_required=1, as_arrays=False, band_df_cutoff=None):
+    def _skipCounter(self, skips: Optional[BandDfSkips], plan: Tuple[int, bool, bool], band_hash_to_function_ids: Dict[int, Set[int]]):
+        """The on_skipped callback for one band's lookup, counting into `skips`; None when not counting."""
+        if skips is None:
+            return None
+        if not getattr(self._storage_config, "STORAGE_BAND_DF_COUNT_SKIPS", True):
+            skips.markUnmeasured("disabled")
+            return None
+        cutoff, df_index_complete, _ = plan
+        if cutoff > 0 and not df_index_complete:
+            skips.markUnmeasured("band_df_index_incomplete")
+            return None
+        return lambda band_hash, df: skips.addSkipped(band_hash_to_function_ids[band_hash], df)
+
+    def _getCandidatesForMinHashesNumpy(self, function_id_to_minhash: Dict[int, "MinHash"], band_matches_required=1, as_arrays=False, band_df_cutoff=None, skips=None):
         """Variant C: accumulate band hits as int64 arrays instead of dict[qid][cid] -> count.
 
         Semantically identical to the dict version (np.unique(..., return_counts=True) counts
@@ -2641,11 +3194,12 @@ class MongoDbStorage(StorageInterface):
         posting list is *shared* by reference between all query functions that hit that band
         hash, so the inner O(pairs) Python loop disappears as well.
         """
-        target_band_hashes_per_band, band_hash_to_function_ids = self._collectBandHashTargets(function_id_to_minhash)
+        target_band_hashes_per_band, band_hash_to_function_ids = self._collectBandHashTargets(function_id_to_minhash, skips)
         hit_chunks = {}
         plan = self._bandLookupPlan(band_df_cutoff)
         for band_number, band_hashes in target_band_hashes_per_band.items():
-            for hit in self._bandLookupHits(band_number, list(band_hashes), plan):
+            on_skipped = self._skipCounter(skips, plan, band_hash_to_function_ids[band_number])
+            for hit in self._bandLookupHits(band_number, list(band_hashes), plan, on_skipped):
                 reference_function_ids = band_hash_to_function_ids[band_number][hit["band_hash"]]
                 # int64, not int32: function ids come from a counter that never reuses an id, so they
                 # pass 2**31 - 1 within a few million samples. numpy 2 then raises OverflowError, and
@@ -2671,7 +3225,9 @@ class MongoDbStorage(StorageInterface):
                 valid_candidates[function_id] = surviving.astype(np.int64, copy=False) if as_arrays else set(surviving.tolist())
         return valid_candidates
 
-    def getCandidateArraysForMinHashes(self, function_id_to_minhash: Dict[int, "MinHash"], band_matches_required=1, band_df_cutoff=None) -> Dict[int, "np.ndarray"]:
+    def getCandidateArraysForMinHashes(
+        self, function_id_to_minhash: Dict[int, "MinHash"], band_matches_required=1, band_df_cutoff=None, skips: Optional[BandDfSkips] = None
+    ) -> Dict[int, "np.ndarray"]:
         """Candidates as sorted int64 arrays rather than sets.
 
         The accumulation already produces arrays and then boxes them into Python sets; a caller
@@ -2679,16 +3235,19 @@ class MongoDbStorage(StorageInterface):
         them again. Measured on a 361k-pair query against 10k samples, that round trip alone was
         most of a second.
         """
-        return self._getCandidatesForMinHashesNumpy(function_id_to_minhash, band_matches_required=band_matches_required, as_arrays=True, band_df_cutoff=band_df_cutoff)
+        return self._getCandidatesForMinHashesNumpy(function_id_to_minhash, band_matches_required=band_matches_required, as_arrays=True, band_df_cutoff=band_df_cutoff, skips=skips)
 
-    def getCandidatesForMinHashes(self, function_id_to_minhash: Dict[int, "MinHash"], band_matches_required=1, band_df_cutoff=None) -> Dict[int, Set[int]]:
+    def getCandidatesForMinHashes(
+        self, function_id_to_minhash: Dict[int, "MinHash"], band_matches_required=1, band_df_cutoff=None, skips: Optional[BandDfSkips] = None
+    ) -> Dict[int, Set[int]]:
         if getattr(self._storage_config, "STORAGE_CANDIDATE_ACCUMULATION", "dict") == "numpy":
-            return self._getCandidatesForMinHashesNumpy(function_id_to_minhash, band_matches_required=band_matches_required, band_df_cutoff=band_df_cutoff)
+            return self._getCandidatesForMinHashesNumpy(function_id_to_minhash, band_matches_required=band_matches_required, band_df_cutoff=band_df_cutoff, skips=skips)
         candidates = {}
-        target_band_hashes_per_band, band_hash_to_function_ids = self._collectBandHashTargets(function_id_to_minhash)
+        target_band_hashes_per_band, band_hash_to_function_ids = self._collectBandHashTargets(function_id_to_minhash, skips)
         plan = self._bandLookupPlan(band_df_cutoff)
         for band_number, band_hashes in target_band_hashes_per_band.items():
-            for hit in self._bandLookupHits(band_number, list(band_hashes), plan):
+            on_skipped = self._skipCounter(skips, plan, band_hash_to_function_ids[band_number])
+            for hit in self._bandLookupHits(band_number, list(band_hashes), plan, on_skipped):
                 reference_function_ids = band_hash_to_function_ids[band_number][hit["band_hash"]]
                 for function_id in reference_function_ids:
                     if function_id not in candidates:
@@ -2707,15 +3266,18 @@ class MongoDbStorage(StorageInterface):
                     valid_candidates[function_id].add(other_id)
         return valid_candidates
 
-    def getCandidatesForMinHash(self, minhash: "MinHash", band_matches_required=1, band_df_cutoff=None) -> Set[int]:
+    def getCandidatesForMinHash(self, minhash: "MinHash", band_matches_required=1, band_df_cutoff=None, skips: Optional[BandDfSkips] = None) -> Set[int]:
         if not minhash.hasMinHash():
             return set()
         candidates = {}
         band_hashes = self.getBandHashesForMinHash(minhash)
+        if skips is not None:
+            skips.addLookups(0, len(band_hashes))
         plan = self._bandLookupPlan(band_df_cutoff)
         for band_number, band_hash in sorted(band_hashes.items()):
+            on_skipped = self._skipCounter(skips, plan, {band_hash: {0}})
             # every document, not the first: under bucketing a hash's postings span several
-            for band_document in self._bandLookupHits(band_number, [band_hash], plan):
+            for band_document in self._bandLookupHits(band_number, [band_hash], plan, on_skipped):
                 # a bucket 0 recreated to hold a hash's bookkeeping can carry no posting list
                 for function_id in band_document.get("function_ids") or []:
                     if function_id not in candidates:
@@ -3094,12 +3656,22 @@ class MongoDbStorage(StorageInterface):
         delete matches `df <= 0` per document, so a count raised again by a concurrent insert in
         between is left alone.
         """
+
+        def function_documents():
+            # a generator, so that nothing is read while the index is incomplete
+            yield from self._getDb().functions.find({"sample_id": sample_id, "_pichash": {"$ne": None}}, {"_pichash": 1, "_id": 0})
+
+        self._subtractPicHashCounts(function_documents())
+
+    def _subtractPicHashCounts(self, function_documents: Iterable[Dict]) -> None:
+        """Take these functions out of the pichash counts, the mirror of _addToPicHashCounts."""
         if not self.isPicHashCountIndexComplete():
             return
         decrements: Dict[Any, int] = {}
-        for function_document in self._getDb().functions.find({"sample_id": sample_id, "_pichash": {"$ne": None}}, {"_pichash": 1, "_id": 0}):
-            encoded_pichash = function_document["_pichash"]
-            decrements[encoded_pichash] = decrements.get(encoded_pichash, 0) + 1
+        for function_document in function_documents:
+            encoded_pichash = function_document.get("_pichash")
+            if encoded_pichash is not None:
+                decrements[encoded_pichash] = decrements.get(encoded_pichash, 0) + 1
         if not decrements:
             return
         collection = self._getDb()[self._PICHASH_COUNT_COLLECTION]
@@ -3374,7 +3946,6 @@ class MongoDbStorage(StorageInterface):
         # STORAGE_DROP_DISASSEMBLY now genuinely shrinks the instance (#137)
         self._getDb()["xcfg"].drop()
 
-    # TODO move to storage interface, remove this from memory storage?
     def getLibraryInfoForSampleId(self, sample_id: int) -> Optional[Dict[str, str]]:
         sample_entry = self.getSampleById(sample_id)
         if sample_entry is None:
@@ -3384,11 +3955,16 @@ class MongoDbStorage(StorageInterface):
         return None
 
     def isPicHash(self, pichash: int) -> bool:
+        # 0 is what a function without a PicHash is stored with, not a hash (as in MemoryStorage)
+        if not pichash:
+            return False
         query = {"pichash": pichash}
         self._encodePichash(query)
         return self._getDb().functions.find_one(query) is not None
 
     def getMatchesForPicHash(self, pichash: int) -> Set[Tuple[int, int, int]]:
+        if not pichash:
+            return set()
         query = {"pichash": pichash}
         self._encodePichash(query)
         return set(
@@ -3401,6 +3977,8 @@ class MongoDbStorage(StorageInterface):
     def getMatchesForPicHashes(self, pichashes: List[int]) -> Dict[int, Set[Tuple[int, int, int]]]:
         encoded_to_decoded = {}
         for pichash in set(pichashes):
+            if not pichash:
+                continue
             query = {"pichash": pichash}
             self._encodePichash(query)
             encoded_to_decoded[query["_pichash"]] = pichash
@@ -3442,12 +4020,7 @@ class MongoDbStorage(StorageInterface):
         # calculate block hashes and add separately
         image_lower = sample_entry.base_addr
         image_upper = image_lower + sample_entry.binary_size
-        picblockhashes = []
-        for hash_entry in self.blockhasher.getBlockhashesForFunction(smda_function, image_lower, image_upper, hash_size=8):
-            for block_entry in hash_entry["offset_tuples"]:
-                block_entry["hash"] = hash_entry["hash"]
-                picblockhashes.append(block_entry)
-        function_entry.picblockhashes = picblockhashes
+        function_entry.picblockhashes = picBlockHashEntries(self.blockhasher, smda_function, image_lower, image_upper)
         # convert for persistance
         function_dict = function_entry.toDict()
         self._encodeFunction(function_dict)
@@ -3531,11 +4104,6 @@ class MongoDbStorage(StorageInterface):
             )
         return evicted
 
-    def clearMatchingCache(self) -> None:
-        # the matching cache is owned by the matcher that created it and dies with that
-        # matcher; the storage object holds no reference to it, so there is nothing to clear
-        return
-
     def getFamilyId(self, family_name: str) -> Optional[int]:
         family_document = self._getDb().families.find_one({"family_name": family_name})
         if family_document is None:
@@ -3546,14 +4114,37 @@ class MongoDbStorage(StorageInterface):
         return self._getDb().families.find().distinct("family_id")
 
     def addFamily(self, family_name: str) -> int:
-        family_document = self._getDb().families.find_one({"family_name": family_name})
+        return self.ensureFamily(family_name)[0]
+
+    def ensureFamily(self, family_name: str) -> Tuple[int, bool]:
+        families = self._getDb().families
+        family_document = families.find_one({"family_name": family_name}, {"family_id": 1, "_id": 0})
         if family_document is not None:
-            return family_document["family_id"]
+            return family_document["family_id"], False
         family_id = self._useCounter("families")
         family_entry = FamilyEntry(family_name=family_name, family_id=family_id)
-        self._dbInsert("families", family_entry.toDict())
-        self._updateDbState()
-        return family_id
+        while True:
+            try:
+                # None when it inserted, which the unique index on family_name makes atomic
+                family_document = families.find_one_and_update({"family_name": family_name}, {"$setOnInsert": family_entry.toDict()}, {"family_id": 1, "_id": 0}, upsert=True)
+                if family_document is None:
+                    break
+            except DuplicateKeyError:
+                # a concurrent upsert of the name won; MongoDB retries most of these itself
+                family_document = families.find_one({"family_name": family_name}, {"family_id": 1, "_id": 0})
+                if family_document is None:
+                    # and its family is gone again since
+                    continue
+            # another writer added the name since the lookup, and the id drawn stays unused
+            return family_document["family_id"], False
+        try:
+            self._updateDbState()
+        except Exception:
+            # the caller learns of the family only once this returns
+            with contextlib.suppress(Exception):
+                self.discardImportedFamily(family_id)
+            raise
+        return family_id, True
 
     def getFamily(self, family_id: int) -> Optional[FamilyEntry]:
         family_document = self._getDb().families.find_one({"family_id": family_id})
@@ -3635,16 +4226,31 @@ class MongoDbStorage(StorageInterface):
                 entries[entry.sample_id] = entry
         return entries
 
-    # TODO add types
-    def getStats(self, with_pichash=True) -> Dict:
-        # we will have to work around using .aggregate(), as a collection with unique pic hashes will easily exceed 16M
-        # https://stackoverflow.com/questions/20348093/mongodb-aggregation-how-to-get-total-records-count
+    def _countDistinctPicHashes(self) -> int:
+        """How many distinct pichashes the stored functions carry.
+
+        While the pichash count index is complete it holds one document per distinct hash, so
+        counting those is the answer, and it reads one small document per hash instead of grouping
+        every function. Only documents with `df > 0` are counted: a sample delete decrements first
+        and removes the documents that reach 0 afterwards (_removeSampleFromPicHashCounts), so a
+        `df <= 0` document is a hash no function holds any more - in between, or for good when
+        the delete died between the two steps. Otherwise the count falls back to the grouping.
+        """
+        if self.isPicHashCountIndexComplete():
+            return self._getDb()[self._PICHASH_COUNT_COLLECTION].count_documents({"df": {"$gt": 0}})
+        # a collection with unique pic hashes will easily exceed 16M, hence the $count rather than
+        # a list of groups; a function without a pichash is not a hash, as in the count index
+        num_unique_pichashes = 0
+        pipeline = [{"$match": {"_pichash": {"$ne": None}}}, {"$group": {"_id": "$_pichash"}}, {"$count": "Total"}]
+        for result in self._getDb().functions.aggregate(pipeline, allowDiskUse=True):
+            num_unique_pichashes = result["Total"]
+        return num_unique_pichashes
+
+    def getStats(self, with_pichash: bool = True) -> Dict[str, Union[int, str, None]]:
         # None signals "not computed", so that consumers can distinguish it from an actual count of 0
         num_unique_pichashes = None
         if with_pichash:
-            num_unique_pichashes = 0
-            for result in self._getDb().functions.aggregate([{"$group": {"_id": "$_pichash"}}, {"$count": "Total"}]):
-                num_unique_pichashes = result["Total"]
+            num_unique_pichashes = self._countDistinctPicHashes()
         # use family statistics to derive relevant values
         stats = {
             "db_state": self._getDbState(),
@@ -3735,6 +4341,13 @@ class MongoDbStorage(StorageInterface):
         # re-add minhashes in batches
         total_functions = self._getDb().functions.count_documents(filter={})
         minhash_functions = 0
+        # every band is gone by now, so a record that cannot be banded must not end the rebuild - it
+        # failed at that batch, leaving it and every later one out of the index, on every run. A
+        # function document without a minhash field (an upsert racing a deletion) has nothing to
+        # band, and a minhash of another length than the configured signatures (imports stored such
+        # unchecked) does not fit the projection, so both are left out
+        signature_bytes = self._minhash_config.MINHASH_SIGNATURE_LENGTH * (1 if self._minhash_config.MINHASH_SIGNATURE_BITS <= 8 else 4)
+        num_skipped = 0
         batch_size = self._minhash_config.MINHASH_BAND_REBUILD_WORK_PACKAGE_SIZE
         if progress_reporter:
             progress_reporter.set_total((total_functions // batch_size) + 1)
@@ -3748,15 +4361,22 @@ class MongoDbStorage(StorageInterface):
             last_function_id = function_documents[-1]["function_id"]
             minhashes = []
             for function_document in function_documents:
-                if function_document["minhash"]:
-                    function_id = function_document["function_id"]
-                    minhash_bytes = bytes.fromhex(function_document["minhash"])
-                    minhash_obj = MinHash(function_id, minhash_bytes, minhash_bits=self._minhash_config.MINHASH_SIGNATURE_BITS)
-                    minhashes.append(minhash_obj)
+                minhash_bytes = bytes.fromhex(function_document.get("minhash") or "")
+                if "minhash" not in function_document:
+                    LOGGER.warning("Function %d has no minhash field, leaving it out of the band index.", function_document["function_id"])
+                if not minhash_bytes:
+                    continue
+                if len(minhash_bytes) != signature_bytes:
+                    num_skipped += 1
+                    continue
+                minhash_obj = MinHash(function_document["function_id"], minhash_bytes, minhash_bits=self._minhash_config.MINHASH_SIGNATURE_BITS)
+                minhashes.append(minhash_obj)
             self._addMinHashesToBands(minhashes)
             minhash_functions += len(minhashes)
             if progress_reporter:
                 progress_reporter.step()
+        if num_skipped:
+            LOGGER.warning("Left %d functions out of the band index, their minhashes are not %d bytes long; recalculating minhashes indexes them.", num_skipped, signature_bytes)
         return {"minhash_functions_indexed": minhash_functions}
 
     def _resetBands(self) -> None:
@@ -3780,7 +4400,8 @@ class MongoDbStorage(StorageInterface):
         self._resetBands()
         functions = self._getDb().functions
         kept_sample_ids: Set[int] = set()
-        num_dropped = num_kept = 0
+        num_dropped = num_kept = num_unbandable = 0
+        signature_bytes = self._minhash_config.MINHASH_SIGNATURE_LENGTH * (1 if self._minhash_config.MINHASH_SIGNATURE_BITS <= 8 else 4)
         # streamed in function_id order rather than listed first: a corpus of ten million functions
         # would otherwise hold every id at once. Each batch only changes documents already read.
         hashed = functions.find({"minhash": {"$nin": ["", None]}}, {"function_id": 1, "_id": 0}).sort("function_id", 1).batch_size(10000)
@@ -3798,7 +4419,15 @@ class MongoDbStorage(StorageInterface):
             kept = [function_id for function_id in batch if function_id not in with_disassembly]
             if kept:
                 kept_documents = list(functions.find({"function_id": {"$in": kept}}, {"function_id": 1, "sample_id": 1, "minhash": 1, "_id": 0}))
-                kept_minhashes = [minhash for minhash in (self._getMinHashFromStorage(document) for document in kept_documents) if minhash is not None]
+                # as in rebuildMinhashBandIndex, one of another length than the configured signature
+                # does not fit the band projection: it stays stored, but is left out of the bands
+                kept_minhashes = []
+                for document in kept_documents:
+                    minhash_bytes = bytes.fromhex(document.get("minhash") or "")
+                    if len(minhash_bytes) != signature_bytes:
+                        num_unbandable += 1
+                        continue
+                    kept_minhashes.append(MinHash(document["function_id"], minhash_bytes, minhash_bits=self._minhash_config.MINHASH_SIGNATURE_BITS))
                 self._addMinHashesToBands(kept_minhashes)
                 kept_sample_ids.update(document["sample_id"] for document in kept_documents)
                 num_kept += len(kept_minhashes)
@@ -3808,6 +4437,8 @@ class MongoDbStorage(StorageInterface):
             num_kept,
             len(kept_sample_ids),
         )
+        if num_unbandable:
+            LOGGER.warning("Left %d kept minhashes out of the band index, they are not %d bytes long.", num_unbandable, signature_bytes)
         return kept_sample_ids
 
     @staticmethod
@@ -3875,32 +4506,31 @@ class MongoDbStorage(StorageInterface):
                     xcfg_missing += 1
                     sample_xcfg_missing += 1
                     continue
-                smda_xcfg = json.loads(function_document["_xcfg"])
-                # rebuilt before anything is counted: a function stored as {} is skipped, and its
-                # old block hashes are not updatable
-                smda_function = smdaFunctionFromXcfg(smda_xcfg, binary_info)
+                # rebuilt and rehashed before anything is counted: a function stored as {} is skipped,
+                # and its old block hashes are not updatable
+                try:
+                    smda_function = smdaFunctionFromXcfg(json.loads(function_document["_xcfg"]), binary_info)
+                    if smda_function is not None:
+                        old_pichash = int(function_document["_pichash"], 16)
+                        old_blockhashes = [{**blockhash, "hash": int(blockhash["hash"], 16)} for blockhash in function_document.get("_picblockhashes", [])]
+                        new_pichash = smda_function.getPicHash(binary_info)
+                        picblockhashes = picBlockHashEntries(self.blockhasher, smda_function, binary_info.base_addr, binary_info.base_addr + binary_info.binary_size)
+                except Exception as error:
+                    # an imported function holds whatever disassembly and hashes, and its sample whatever
+                    # architecture, base address and size, the export stated: one that cannot be rehashed
+                    # would fail the job on every run, so it is skipped like one without disassembly
+                    LOGGER.warning("Function %d of sample %d cannot be rehashed from its stored disassembly and is skipped: %s", function_document["function_id"], sample_id, error)
+                    smda_function = None
                 if smda_function is None:
                     # stored as {} - as unrehashable as a missing blob, so the sample must not be stamped
                     xcfg_missing += 1
                     sample_xcfg_missing += 1
                     continue
-                old_pichash = int(function_document["_pichash"], 16)
-                old_blockhashes = []
-                if "_picblockhashes" in function_document:
-                    for blockhash in function_document["_picblockhashes"]:
-                        blockhash["hash"] = int(blockhash["hash"], 16)
-                        old_blockhashes.append(blockhash)
-                    picblockhashes_updatable += len(old_blockhashes)
-                new_pichash = smda_function.getPicHash(binary_info)
+                picblockhashes_updatable += len(old_blockhashes)
                 if old_pichash != new_pichash:
                     functions_updated += 1
                     update_document["pichash"] = new_pichash
                 # check if any blockhashes changed and possibly stage for update
-                picblockhashes = []
-                for hash_entry in self.blockhasher.getBlockhashesForFunction(smda_function, binary_info.base_addr, binary_info.base_addr + binary_info.binary_size, hash_size=8):
-                    for block_entry in hash_entry["offset_tuples"]:
-                        block_entry["hash"] = hash_entry["hash"]
-                        picblockhashes.append(block_entry)
                 set_old = set([(pbh["offset"], pbh["hash"]) for pbh in old_blockhashes])
                 set_new = set([(pbh["offset"], pbh["hash"]) for pbh in picblockhashes])
                 if len(set_new) != len(set_old.intersection(set_new)):
@@ -4007,10 +4637,15 @@ class MongoDbStorage(StorageInterface):
             # nothing reads the index while it is not trusted, so there is nothing to keep current;
             # rebuildPicBlockHashIndex() will pick these functions up when it runs
             return 0
+        # grouped in one pass: filtering the documents once per sample was quadratic in a batch of
+        # many samples (#300), which importFunctionEntries may still be handed
+        documents_by_sample: Dict[int, List[Dict]] = {}
+        for document in function_documents:
+            documents_by_sample.setdefault(document["sample_id"], []).append(document)
         updates = []
-        for sample_id in sorted({document["sample_id"] for document in function_documents}):
-            of_sample = [document for document in function_documents if document["sample_id"] == sample_id]
-            updates.extend(UpdateOne({"_id": block_hash}, {"$addToSet": {"sample_ids": sample_id}}, upsert=True) for block_hash in self._picBlockHashesOfDocuments(of_sample))
+        for sample_id in sorted(documents_by_sample):
+            for block_hash in self._picBlockHashesOfDocuments(documents_by_sample[sample_id]):
+                updates.append(UpdateOne({"_id": block_hash}, {"$addToSet": {"sample_ids": sample_id}}, upsert=True))
         if updates:
             self._getDb()[self._PICBLOCKHASH_INDEX_COLLECTION].bulk_write(updates, ordered=False)
         return len(updates)
@@ -4064,8 +4699,8 @@ class MongoDbStorage(StorageInterface):
         LOGGER.info("Rebuilt picblockhash index over %d distinct block hashes.", num_hashes)
         return num_hashes
 
-    def _reduceToUniqueBlocksUsingIndex(self, candidate_picblockhashes: Dict, sample_ids: List[int]) -> None:
-        """Drop every candidate the index shows in a sample outside the request."""
+    def _reduceToUniqueBlocksUsingIndex(self, candidate_picblockhashes: Dict, sample_ids: List[int], progress: UniqueBlocksProgressReporter) -> None:
+        """Drop every candidate the index shows in a sample outside the request, a step of <progress> per candidate."""
         requested_sample_ids = set(sample_ids)
         collection = self._getDb()[self._PICBLOCKHASH_INDEX_COLLECTION]
         candidate_hashes = list(candidate_picblockhashes)
@@ -4074,23 +4709,22 @@ class MongoDbStorage(StorageInterface):
             for document in collection.find({"_id": {"$in": hash_slice}}, {"sample_ids": 1}):
                 if any(sample_id not in requested_sample_ids for sample_id in document["sample_ids"]):
                     candidate_picblockhashes.pop(document["_id"], None)
+            progress.step(len(hash_slice))
 
-    def _reduceToUniqueBlocksByScan(self, candidate_picblockhashes: Dict, sample_ids: List[int], progress_reporter=None) -> None:
-        """The pre-index elimination: read every function that has block hashes.
+    def _reduceToUniqueBlocksByScan(self, candidate_picblockhashes: Dict, sample_ids: List[int], progress: UniqueBlocksProgressReporter) -> None:
+        """The pre-index elimination: read every function that has block hashes, a step of <progress> per function.
 
         Kept as the fallback for an instance whose index has not been built yet, so that upgrading
         never silently changes results - it only stays slow until rebuildPicBlockHashIndex runs.
         """
-        if progress_reporter is not None:
-            progress_reporter.set_total(self._getDb().functions.count_documents(filter={}))
         for entry in self._getDb().functions.find({"_picblockhashes": {"$exists": True, "$ne": []}}, {"sample_id": 1, "_picblockhashes": 1, "_id": 0}):
-            if progress_reporter is not None:
-                progress_reporter.step()
+            progress.step()
             if entry["sample_id"] not in sample_ids:
                 for block_entry in entry["_picblockhashes"]:
                     candidate_picblockhashes.pop(block_entry["hash"], None)
 
     def getUniqueBlocks(self, sample_ids: List[int], progress_reporter=None) -> Dict:
+        progress = UniqueBlocksProgressReporter.wrap(progress_reporter)
         # query once to get all blocks from the functions of our samples
         block_statistics: Dict[str, Any] = {
             "by_sample_id": {sample_id: {"sample_id": sample_id, "total_blocks": 0, "characteristic_blocks": 0, "unique_blocks": 0} for sample_id in sample_ids},
@@ -4098,15 +4732,25 @@ class MongoDbStorage(StorageInterface):
             "num_samples": len(sample_ids),
         }
         candidate_picblockhashes: Dict[int, Dict[str, Any]] = {}
+        # expect every function of the samples; those without blocks take no step, and the next
+        # start_phase fills what they leave
+        num_functions = sum(
+            document.get("statistics", {}).get("num_functions", 0)
+            for document in self._getDb().samples.find({"sample_id": {"$in": sample_ids}}, {"statistics.num_functions": 1, "_id": 0})
+        )
+        progress.start_phase("collect", num_functions)
         for entry in self._getDb().functions.find(
             {"sample_id": {"$in": sample_ids}, "_picblockhashes": {"$exists": True, "$ne": []}}, {"function_id": 1, "sample_id": 1, "_picblockhashes": 1, "_id": 0}
         ):
             sample_id = entry["sample_id"]
             for block_entry in entry["_picblockhashes"]:
                 block_hash = block_entry["hash"]
-                if block_hash not in candidate_picblockhashes:
+                candidate = candidate_picblockhashes.get(block_hash)
+                # a block in several functions is represented by the lowest function_id, as
+                # MemoryStorage has it, whatever order find() answers in (#283)
+                if candidate is None or entry["function_id"] < candidate["function_id"]:
                     candidate_picblockhashes[block_hash] = {
-                        "samples": set(),
+                        "samples": candidate["samples"] if candidate is not None else set(),
                         "length": block_entry["length"],
                         "function_id": entry["function_id"],
                         "sample_id": sample_id,
@@ -4116,6 +4760,7 @@ class MongoDbStorage(StorageInterface):
                         "score": 0,
                     }
                 candidate_picblockhashes[block_hash]["samples"].add(sample_id)
+            progress.step()
         # update statistics based on candidates
         for picblockhash, entry in candidate_picblockhashes.items():
             for sample_id in entry["samples"]:
@@ -4123,13 +4768,17 @@ class MongoDbStorage(StorageInterface):
         LOGGER.info(f"Found {len(candidate_picblockhashes)} candidate picblock hashes")
         # remove those that are not unique
         if self._isPicBlockHashIndexComplete():
-            self._reduceToUniqueBlocksUsingIndex(candidate_picblockhashes, sample_ids)
+            progress.start_phase("eliminate", len(candidate_picblockhashes))
+            self._reduceToUniqueBlocksUsingIndex(candidate_picblockhashes, sample_ids, progress)
         else:
+            # the scan steps once per function with blocks; counting those would read the collection
+            # once more, so the phase expects the collection's size, as its metadata estimates it
+            progress.start_phase("eliminate", self._getDb().functions.estimated_document_count())
             LOGGER.warning(
                 "picblockhash index is not built - falling back to a full scan of the functions collection. "
                 "Run rebuildPicBlockHashIndex() (Worker.rebuildPicBlockHashIndex) to enable the indexed path."
             )
-            self._reduceToUniqueBlocksByScan(candidate_picblockhashes, sample_ids, progress_reporter=progress_reporter)
+            self._reduceToUniqueBlocksByScan(candidate_picblockhashes, sample_ids, progress)
         # update statistics again after having reduced to results
         for picblockhash, entry in candidate_picblockhashes.items():
             if len(entry["samples"]) == 1:
@@ -4139,27 +4788,21 @@ class MongoDbStorage(StorageInterface):
                 block_statistics["by_sample_id"][sample_id]["characteristic_blocks"] += 1
         block_statistics["unique_blocks_overall"] = len(candidate_picblockhashes)
         LOGGER.info(f"Reduced to {len(candidate_picblockhashes)} unique picblock hashes")
-        # we are basically finished when we reached this step, so set progress to 100%
-        if progress_reporter is not None:
-            progress_reporter.set_total(1)
-            progress_reporter.step()
         # iterate over candidates by function_id and extract instructions
         function_id_to_block_offsets = {}
+        progress.start_phase("score", len(candidate_picblockhashes))
         for picblockhash, entry in candidate_picblockhashes.items():
             candidate_picblockhashes[picblockhash]["samples"] = sorted(list(entry["samples"]))
             # we calculate the score for this block as 80% of how well it covers the samples and 20% how far its size is away from an "ideal" signature block
-            sample_score = 100.0 * len(entry["samples"]) / len(sample_ids)
-            length_score = 100.0
-            if entry["length"] < 7:
-                length_score = 100.0 - (100.0 * (7 - entry["length"]) / 7)
-            elif entry["length"] > 10:
-                length_score = 100.0 * (1 / (entry["length"] - 10))
-            candidate_picblockhashes[picblockhash]["score"] = 0.8 * sample_score + 0.2 * length_score
+            candidate_picblockhashes[picblockhash]["score"] = blockScore(len(entry["samples"]), len(sample_ids), entry["length"])
             if entry["function_id"] not in function_id_to_block_offsets:
                 function_id_to_block_offsets[entry["function_id"]] = []
             function_id_to_block_offsets[entry["function_id"]].append((entry["offset"], picblockhash))
+            progress.step()
         block_function_ids = list(function_id_to_block_offsets.keys())
-        block_xcfg_blobs = self._fetchXcfgBlobs(block_function_ids)
+        # a step per xcfg blob fetched and per function read
+        progress.start_phase("extract", 2 * len(block_function_ids))
+        block_xcfg_blobs = self._fetchXcfgBlobs(block_function_ids, progress_reporter=progress)
         for entry in self._getDb().functions.find({"function_id": {"$in": block_function_ids}}, {"function_id": 1, "_xcfg": 1, "_id": 0}):
             function_id = entry["function_id"]
             # inline `_xcfg` is the fallback for pre-migration documents (see _attachXcfgBlobs)
@@ -4173,7 +4816,11 @@ class MongoDbStorage(StorageInterface):
                 if block_instructions is None:
                     continue
                 candidate_picblockhashes[picblockhash]["instructions"] = block_instructions
+            progress.step()
         LOGGER.info(f"Instructions for {len(candidate_picblockhashes)} blocks extracted.")
+        # called directly rather than by Worker.getUniqueBlocks, which finishes its own
+        if progress is not progress_reporter:
+            progress.finish()
         return {"statistics": block_statistics, "unique_blocks": candidate_picblockhashes}
 
     ##### helpers for search ######
