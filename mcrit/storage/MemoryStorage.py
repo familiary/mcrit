@@ -10,22 +10,23 @@ import time
 import uuid
 from collections import defaultdict
 from copy import copy, deepcopy
-from itertools import zip_longest
-from typing import TYPE_CHECKING, Any, Callable, Dict, Iterable, List, Optional, Set, Tuple, Union
+from typing import TYPE_CHECKING, Any, Callable, Dict, Iterable, Iterator, List, Optional, Set, Tuple, Union
 
 from packaging import version as packaging_version
 from picblocks.blockhasher import BlockHasher
+from smda.SmdaConfig import SmdaConfig
 
 from mcrit.index.SearchCursor import FullSearchCursor
 from mcrit.index.SearchQueryTree import AndNode, BaseVisitor, FilterSingleElementLists, NodeType, OrNode, PropagateNot, SearchConditionNode, SearchFieldResolver
 from mcrit.minhash.MinHash import MinHash
 from mcrit.minhash.MinHasher import MINHASH_SHINGLER_REVISION
 from mcrit.storage.FamilyEntry import FamilyEntry
-from mcrit.storage.FunctionEntry import FunctionEntry
+from mcrit.storage.FunctionEntry import FunctionEntry, picBlockHashEntries
 from mcrit.storage.FunctionLabelEntry import FunctionLabelEntry
 from mcrit.storage.MatchingCache import MatchingCache, StorageBackedMatchingCache
 from mcrit.storage.SampleEntry import TIMESTAMP_FORMAT, SampleEntry
-from mcrit.storage.StorageInterface import BinaryStream, StorageInterface
+from mcrit.storage.StorageInterface import BandDfSkips, BinaryStream, StorageInterface, isSha256
+from mcrit.storage.UniqueBlocksResult import UniqueBlocksProgressReporter, blockScore
 
 if TYPE_CHECKING:  # pragma: no cover
     from smda.common.SmdaFunction import SmdaFunction
@@ -103,11 +104,20 @@ class MemorySearchTranspiler(BaseVisitor):
             regex = re.compile(re.escape(node.value), re.IGNORECASE)
             inverse = node.operator == "!?"
 
+            def matches(value):
+                # matched as MongoDB stores the value: a datetime as text, a pichash in hex
+                if isinstance(value, datetime.datetime):
+                    value = value.strftime(TIMESTAMP_FORMAT)
+                elif node.field == "pichash" and isinstance(value, int):
+                    value = hex(value)
+                # a regex never matches a missing or non-string value in MongoDB, so "!?" always does
+                return isinstance(value, str) and regex.search(value) is not None
+
             def check_regex(entry):
                 value = _get_field(entry, node.field)
-                if not isinstance(value, str):
-                    return False
-                return (regex.search(value) is not None) ^ inverse
+                # MongoDB matches a list when one of its elements matches
+                found = any(matches(element) for element in value) if isinstance(value, list) else matches(value)
+                return found ^ inverse
 
             return check_regex
 
@@ -168,6 +178,8 @@ class MemoryStorage(StorageInterface):
         self._bands = {band_number: {} for band_number in range(self._storage_config.STORAGE_NUM_BANDS)}
         self._minhash_versions: Dict[int, str] = {}
         self._minhash_shingler_revisions: Dict[int, int] = {}
+        # sample_id -> (smda version, shingler revision) it was stored by, until its minhashes are recorded
+        self._minhash_pending: Dict[int, Tuple[str, int]] = {}
         self._counters = defaultdict(lambda: 0)
         # initialize query sample/function ids
         if self._counters["query_samples"] == 0:
@@ -205,7 +217,6 @@ class MemoryStorage(StorageInterface):
         """For MemoryStorage, this is a dummy function and we do not persist logging messages"""
         logging.info(event_msg)
 
-    # TODO check if this works
     def deleteSample(self, sample_id: int) -> bool:
         if not self.isSampleId(sample_id):
             return False
@@ -348,11 +359,17 @@ class MemoryStorage(StorageInterface):
     def _removeFunction(self, function_id: int, sample_id: int) -> None:
         """Remove a regular function along with its pichash and band entries."""
         function_entry = self._functions.pop(function_id)
+        # 0 is a function without a PicHash, never indexed; an emptied bucket goes with its last holder
         if function_entry.pichash:
-            self._pichashes[function_entry.pichash].discard((function_entry.family_id, sample_id, function_id))
-        minhash = function_entry.getMinHash(self._minhash_config.MINHASH_SIGNATURE_BITS)
-        if not minhash or not minhash.hasMinHash():
+            matches = self._pichashes.get(function_entry.pichash)
+            if matches is not None:
+                matches.discard((function_entry.family_id, sample_id, function_id))
+                if not matches:
+                    del self._pichashes[function_entry.pichash]
+        # one that cannot have been banded is not read at all
+        if not self._hasBandableLength(function_entry.minhash):
             return
+        minhash = function_entry.getMinHash(self._minhash_config.MINHASH_SIGNATURE_BITS)
         for band_number, band_hash in sorted(self.getBandHashesForMinHash(minhash).items()):
             if band_hash not in self._bands[band_number]:
                 continue
@@ -376,17 +393,21 @@ class MemoryStorage(StorageInterface):
             # update sample_entry and function_entries with new family information
             self._samples[sample_id].family = family_name
             self._samples[sample_id].family_id = family_id
+            num_functions_moved = 0
             for function_id, function_entry in self._functions.items():
                 if function_entry.sample_id == sample_id:
                     function_entry.family_id = family_id
                     self._functions[function_id] = function_entry
-                    self._pichashes[function_entry.pichash].remove((old_family_id, sample_id, function_id))
-                    self._pichashes[function_entry.pichash].add((family_id, sample_id, function_id))
-            # update family information itself
+                    # 0 is what a function without a PicHash is stored with, and never indexed
+                    if function_entry.pichash:
+                        self._pichashes[function_entry.pichash].remove((old_family_id, sample_id, function_id))
+                        self._pichashes[function_entry.pichash].add((family_id, sample_id, function_id))
+                    num_functions_moved += 1
+            # update family information itself, by the functions moved as MongoDbStorage does
             self._families[old_family_id].num_samples -= 1
-            self._families[old_family_id].num_functions -= self._samples[sample_id].statistics["num_functions"]
+            self._families[old_family_id].num_functions -= num_functions_moved
             self._families[family_id].num_samples += 1
-            self._families[family_id].num_functions += self._samples[sample_id].statistics["num_functions"]
+            self._families[family_id].num_functions += num_functions_moved
             if self._samples[sample_id].is_library:
                 self._families[old_family_id].num_library_samples -= 1
                 self._families[family_id].num_library_samples += 1
@@ -437,8 +458,13 @@ class MemoryStorage(StorageInterface):
             new_num_functions = new_family_info.num_functions + old_family_info.num_functions
             new_num_lib_samples = new_family_info.num_library_samples + old_family_info.num_library_samples
             # the attribution moves with the samples: a rename onto an existing family merges
-            # both actor lists (a review of #57 caught the rename dropping them)
-            merged_actors = FamilyEntry.normalizeActors(list(new_family_info.actors or []) + list(old_family_info.actors or []))
+            # both actor lists (a review of #57 caught the rename dropping them), up to MAX_ACTORS
+            # as an import does - uncapped, renaming many families into one grew it without bound
+            merged_actors, num_dropped = FamilyEntry.mergeActors(new_family_info.actors, old_family_info.actors)
+            if num_dropped:
+                LOGGER.warning(
+                    "Family %d would be attributed to more than %d actors, dropping %d actors of merged family %d.", new_family_id, FamilyEntry.MAX_ACTORS, num_dropped, family_id
+                )
             self._families[new_family_id].actors = merged_actors
             # update family_entry
             if family_id == 0:
@@ -458,8 +484,9 @@ class MemoryStorage(StorageInterface):
             for function_id, function_entry in self._functions.items():
                 if family_id == function_entry.family_id:
                     self._functions[function_id].family_id = new_family_id
-                    self._pichashes[function_entry.pichash].remove((family_id, function_entry.sample_id, function_id))
-                    self._pichashes[function_entry.pichash].add((new_family_id, function_entry.sample_id, function_id))
+                    if function_entry.pichash:
+                        self._pichashes[function_entry.pichash].remove((family_id, function_entry.sample_id, function_id))
+                        self._pichashes[function_entry.pichash].add((new_family_id, function_entry.sample_id, function_id))
         self._updateDbState()
         return True
 
@@ -510,12 +537,45 @@ class MemoryStorage(StorageInterface):
         self._releaseSampleBinary(sha256, sample_id)
         return True
 
+    def deleteOrphanedSampleBinaries(self, dry_run: bool = False) -> Dict[str, Any]:
+        # as MongoDbStorage does; a binary is held in one piece here, so there are no chunks to look for
+        report: Dict[str, Any] = {"dry_run": dry_run, "binaries": 0, "stale_sample_ids": 0, "chunk_files": 0}
+        for sha256, (_, sample_ids) in list(self._sample_binaries.items()):
+            stale = {sample_id for sample_id in sample_ids if self._canLookUpSampleId(sample_id) and not self.isSampleId(sample_id)}
+            if stale == sample_ids:
+                report["binaries"] += 1
+                if not dry_run:
+                    del self._sample_binaries[sha256]
+                continue
+            report["stale_sample_ids"] += len(stale)
+            if not dry_run:
+                sample_ids.difference_update(stale)
+        return report
+
     def recomputeFamilyStats(self, progress_reporter=None) -> Dict[str, Any]:
-        report: Dict[str, Any] = {"num_families": 0, "num_families_corrected": 0, "num_families_created": 0, "corrections": {}}
+        report: Dict[str, Any] = {"num_families": 0, "num_families_corrected": 0, "num_families_created": 0, "num_families_merged": 0, "corrections": {}}
+        missing_family_names: Dict[int, str] = {}
         for sample_entry in self._samples.values():
             if sample_entry.family_id not in self._families:
-                self._families[sample_entry.family_id] = FamilyEntry(family_name=sample_entry.family, family_id=sample_entry.family_id)
+                missing_family_names.setdefault(sample_entry.family_id, sample_entry.family)
+        for family_id, family_name in missing_family_names.items():
+            other_family_id = self.getFamilyId(family_name)
+            if other_family_id is None:
+                self._families[family_id] = FamilyEntry(family_name=family_name, family_id=family_id)
                 report["num_families_created"] += 1
+                continue
+            # a name is one family, as in MongoDbStorage: its samples and functions are filed there
+            LOGGER.warning("Family %d has no entry, and its name %r is family %d's: its samples and functions are filed there.", family_id, family_name, other_family_id)
+            for sample_entry in self._samples.values():
+                if sample_entry.family_id == family_id:
+                    sample_entry.family_id = other_family_id
+            for function_id, function_entry in self._functions.items():
+                if function_entry.family_id == family_id:
+                    function_entry.family_id = other_family_id
+                    if function_entry.pichash:
+                        self._pichashes[function_entry.pichash].discard((family_id, function_entry.sample_id, function_id))
+                        self._pichashes[function_entry.pichash].add((other_family_id, function_entry.sample_id, function_id))
+            report["num_families_merged"] += 1
         functions_by_family: Dict[int, int] = {}
         for function_entry in self._functions.values():
             functions_by_family[function_entry.family_id] = functions_by_family.get(function_entry.family_id, 0) + 1
@@ -537,17 +597,20 @@ class MemoryStorage(StorageInterface):
         num_hashed = 0
         for function_id in self._sample_id_to_function_ids[sample_id]:
             function_entry = self._functions[function_id]
-            minhash = function_entry.getMinHash(self._minhash_config.MINHASH_SIGNATURE_BITS)
-            if not minhash or not minhash.hasMinHash():
+            if not function_entry.minhash:
                 continue
             num_hashed += 1
-            for band_number, band_hash in sorted(self.getBandHashesForMinHash(minhash).items()):
+            # as in deleteSample, one that cannot have been banded is not read
+            band_hashes = {}
+            if self._hasBandableLength(function_entry.minhash):
+                band_hashes = self.getBandHashesForMinHash(function_entry.getMinHash(self._minhash_config.MINHASH_SIGNATURE_BITS))
+            for band_number, band_hash in sorted(band_hashes.items()):
                 if band_hash in self._bands[band_number]:
                     self._bands[band_number][band_hash] = [fid for fid in self._bands[band_number][band_hash] if fid != function_id]
                     if not self._bands[band_number][band_hash]:
                         del self._bands[band_number][band_hash]
             function_entry.minhash = b""
-            function_entry.shingler_composition = {}
+            function_entry.minhash_shingle_composition = {}
         self._minhash_versions.pop(sample_id, None)
         self._minhash_shingler_revisions.pop(sample_id, None)
         return num_hashed
@@ -555,6 +618,7 @@ class MemoryStorage(StorageInterface):
     def deleteRehashableMinHashes(self, progress_reporter=None) -> Set[int]:
         self._bands = {band_number: {} for band_number in self._bands}
         kept_sample_ids: Set[int] = set()
+        signature_bytes = self._minhash_config.MINHASH_SIGNATURE_LENGTH * (1 if self._minhash_config.MINHASH_SIGNATURE_BITS <= 8 else 4)
         for function_entry in self._functions.values():
             minhash = function_entry.getMinHash(self._minhash_config.MINHASH_SIGNATURE_BITS)
             if not minhash or not minhash.hasMinHash():
@@ -563,8 +627,11 @@ class MemoryStorage(StorageInterface):
                 function_entry.minhash = b""
                 function_entry.minhash_shingle_composition = {}
             else:
-                # no disassembly to compute it from again: kept, and banded again
-                self.addMinHash(minhash)
+                # no disassembly to compute it from again: kept, and banded again - unless it is of
+                # another length than the configured signature, which does not fit the band projection
+                if len(function_entry.minhash) == signature_bytes:
+                    # rebuilt from its bytes, it carries no composition: the function keeps its own
+                    self.addMinHash(minhash, keep_composition=True)
                 kept_sample_ids.add(function_entry.sample_id)
         return kept_sample_ids
 
@@ -575,12 +642,37 @@ class MemoryStorage(StorageInterface):
         self._bands = {band_number: {} for band_number in self._bands}
         return num_deleted
 
-    def setMinHashVersionForSamples(self, smda_version: str, sample_ids: Optional[List[int]] = None, except_sample_ids: Optional[Iterable[int]] = None) -> None:
+    def setMinHashVersionForSamples(
+        self, smda_version: str, sample_ids: Optional[List[int]] = None, except_sample_ids: Optional[Iterable[int]] = None, finish_pending: bool = False
+    ) -> None:
         excepted = set(except_sample_ids or [])
         for sample_id in list(self._samples) if sample_ids is None else sample_ids:
             if sample_id in self._samples and sample_id not in excepted:
                 self._minhash_versions[sample_id] = smda_version
                 self._minhash_shingler_revisions[sample_id] = MINHASH_SHINGLER_REVISION
+                if finish_pending:
+                    self._minhash_pending.pop(sample_id, None)
+                elif sample_id in self._minhash_pending:
+                    self._minhash_pending[sample_id] = (smda_version, MINHASH_SHINGLER_REVISION)
+
+    def getSamplesWithPendingMinHashes(self, threshold_version: str) -> List[int]:
+        threshold = packaging_version.parse(threshold_version)
+        return sorted(
+            sample_id
+            for sample_id, (smda_version, shingler_revision) in self._minhash_pending.items()
+            if sample_id in self._samples and not self._isStaleMinHashVersion(smda_version, threshold) and shingler_revision == MINHASH_SHINGLER_REVISION
+        )
+
+    def getSamplesWithUnhashedFunctions(self, sample_ids: List[int]) -> Set[int]:
+        return {
+            sample_id
+            for sample_id in sample_ids
+            if sample_id in self._samples
+            and any(
+                not function_entry.minhash and function_entry.xcfg and self.isHashableBySize(function_entry.num_instructions, function_entry.num_blocks)
+                for function_entry in (self._functions[function_id] for function_id in self._sample_id_to_function_ids[sample_id])
+            )
+        }
 
     def getSamplesWithStaleMinHashes(self, threshold_version: str) -> List[int]:
         threshold = packaging_version.parse(threshold_version)
@@ -673,7 +765,9 @@ class MemoryStorage(StorageInterface):
                     function_entry = self._addFunction(sample_entry, smda_function)
                     function_ids.append(function_entry.function_id)
                 self._sample_id_to_function_ids[sample_entry.sample_id] = function_ids
-                self._updateFamilyStats(family_id, +1, sample_entry.statistics["num_functions"], int(sample_entry.is_library))
+                # the functions stored, as deleteSample counts them: the report's statistics are its own claim
+                self._updateFamilyStats(family_id, +1, len(function_ids), int(sample_entry.is_library))
+                self._minhash_pending[sample_entry.sample_id] = (SmdaConfig().VERSION, MINHASH_SHINGLER_REVISION)
             else:
                 LOGGER.warning("Sample %s already existed, skipping.", smda_report.sha256)
         return sample_entry
@@ -686,9 +780,17 @@ class MemoryStorage(StorageInterface):
             sample_entry.sha256_verified = False
             self._samples[sample_id] = sample_entry
             self._sample_by_sha256[sample_entry.sha256] = sample_id
-            self._updateFamilyStats(sample_entry.family_id, +1, sample_entry.statistics["num_functions"], int(sample_entry.is_library))
+            # its functions are counted as they are imported, not by the statistics the export states;
+            # the caller learns of the sample only once this returns, as in MongoDbStorage
+            try:
+                self._updateFamilyStats(sample_entry.family_id, +1, 0, int(sample_entry.is_library))
+            except Exception:
+                del self._samples[sample_id]
+                self._sample_by_sha256.pop(sample_entry.sha256, None)
+                raise
             return sample_entry
-        # the entry still carries the id it had in the export, which here may well be another sample's
+        # not this entry's sample: the entry still carries the id it had in the export, which here may
+        # well be another sample's, so the caller must not attach the entry's functions to its sample_id
         LOGGER.warning("Sample %s already existed, skipping.", sample_entry.sha256)
         return None
 
@@ -698,21 +800,48 @@ class MemoryStorage(StorageInterface):
         # only the sample this entry was imported as, as MongoDbStorage does
         if stored is None or stored.sha256 != sample_entry.sha256:
             return
+        num_functions_discarded = 0
         for function_id in self._sample_id_to_function_ids.pop(sample_id, []):
             function_entry = self._functions.pop(function_id, None)
-            if function_entry is not None and function_entry.pichash:
-                self._pichashes.get(function_entry.pichash, set()).discard((function_entry.family_id, sample_id, function_id))
+            if function_entry is None:
+                continue
+            num_functions_discarded += 1
+            if function_entry.pichash:
+                matches = self._pichashes.get(function_entry.pichash)
+                if matches is not None:
+                    matches.discard((function_entry.family_id, sample_id, function_id))
+                    if not matches:
+                        del self._pichashes[function_entry.pichash]
+            # and its band entries, of which a failed addMinHashes may have left none
+            if not self._hasBandableLength(function_entry.minhash):
+                continue
+            for band_number, band_hash in self.getBandHashesForMinHash(function_entry.getMinHash(self._minhash_config.MINHASH_SIGNATURE_BITS)).items():
+                band_function_ids = self._bands[band_number].get(band_hash)
+                if band_function_ids is not None and function_id in band_function_ids:
+                    band_function_ids.remove(function_id)
+                    if not band_function_ids:
+                        del self._bands[band_number][band_hash]
         del self._samples[sample_id]
         self._sample_by_sha256.pop(sample_entry.sha256, None)
-        # the mirror of importSampleEntry's increment; the family stays, as in MongoDbStorage
-        self._updateFamilyStats(sample_entry.family_id, -1, -sample_entry.statistics["num_functions"], -int(sample_entry.is_library))
+        # the mirror of the increments of importSampleEntry and of its functions' imports; the family
+        # stays, as in MongoDbStorage
+        self._updateFamilyStats(sample_entry.family_id, -1, -num_functions_discarded, -int(sample_entry.is_library))
         self._updateDbState()
+
+    def discardImportedFamily(self, family_id: int) -> bool:
+        if family_id == 0 or family_id not in self._families or any(sample_entry.family_id == family_id for sample_entry in self._samples.values()):
+            return False
+        del self._families[family_id]
+        self._updateDbState()
+        return True
 
     def importFunctionEntry(self, function_entry: "FunctionEntry") -> Optional["FunctionEntry"]:
         function_entry.function_id = self._useCounter("functions")
         if function_entry.function_name and len(function_entry.function_labels) == 0:
             new_function_entry_label = FunctionLabelEntry(function_entry.function_name, "mcrit-import")
             function_entry.function_labels.append(new_function_entry_label)
+        # counted before it is stored, as in importFunctionEntries
+        self._updateFamilyStats(function_entry.family_id, 0, 1, 0)
         # add function to regular storage
         self._functions[function_entry.function_id] = function_entry
         if function_entry.sample_id not in self._sample_id_to_function_ids:
@@ -730,6 +859,9 @@ class MemoryStorage(StorageInterface):
             if function_entry.function_name and len(function_entry.function_labels) == 0:
                 new_function_entry_label = FunctionLabelEntry(function_entry.function_name, "mcrit-import")
                 function_entry.function_labels.append(new_function_entry_label)
+            # counted before it is stored, so that discardImportedSample, which takes off the functions
+            # it finds stored, never takes off one its family did not count
+            self._updateFamilyStats(function_entry.family_id, 0, 1, 0)
             # add function to regular storage
             self._functions[function_entry.function_id] = function_entry
             if function_entry.sample_id not in self._sample_id_to_function_ids:
@@ -741,7 +873,6 @@ class MemoryStorage(StorageInterface):
                 self._pichashes[function_entry.pichash].add((function_entry.family_id, function_entry.sample_id, function_entry.function_id))
         return function_entries
 
-    # TODO return type?
     def getLibraryInfoForSampleId(self, sample_id: int) -> Optional[Dict[str, str]]:
         if sample_id not in self._samples:
             return None
@@ -772,12 +903,7 @@ class MemoryStorage(StorageInterface):
         function_entry = FunctionEntry(sample_entry, smda_function, self._useCounter("functions"), minhash=minhash)
         image_lower = sample_entry.base_addr
         image_upper = image_lower + sample_entry.binary_size
-        picblockhashes = []
-        for hash_entry in self.blockhasher.getBlockhashesForFunction(smda_function, image_lower, image_upper, hash_size=8):
-            for block_entry in hash_entry["offset_tuples"]:
-                block_entry["hash"] = hash_entry["hash"]
-                picblockhashes.append(block_entry)
-        function_entry.picblockhashes = picblockhashes
+        function_entry.picblockhashes = picBlockHashEntries(self.blockhasher, smda_function, image_lower, image_upper)
         return function_entry
 
     def _registerFunction(self, function_entry: "FunctionEntry", minhash: Optional["MinHash"] = None) -> None:
@@ -791,7 +917,7 @@ class MemoryStorage(StorageInterface):
                 self._pichashes[function_entry.pichash] = set()
             self._pichashes[function_entry.pichash].add((function_entry.family_id, function_entry.sample_id, function_entry.function_id))
 
-    def addMinHash(self, minhash: "MinHash") -> bool:
+    def addMinHash(self, minhash: "MinHash", keep_composition: bool = False) -> bool:
         if minhash.function_id is None:
             return False
         is_query_function = minhash.function_id < 0
@@ -800,15 +926,16 @@ class MemoryStorage(StorageInterface):
             LOGGER.warning("addMinHash() - no function with id %d, skipping its minhash.", minhash.function_id)
             return False
         functions[minhash.function_id].minhash = minhash.getMinHash()
-        functions[minhash.function_id].minhash_shingle_composition = minhash.getComposition()
+        if not keep_composition:
+            functions[minhash.function_id].minhash_shingle_composition = minhash.getComposition()
         # query functions are not indexed into bands, they are only ever used as query input
         if not is_query_function:
             self._addMinHashToBands(minhash)
         return True
 
-    def addMinHashes(self, minhashes: List["MinHash"]) -> None:
+    def addMinHashes(self, minhashes: List["MinHash"], keep_composition: bool = False) -> None:
         for minhash in minhashes:
-            self.addMinHash(minhash)
+            self.addMinHash(minhash, keep_composition=keep_composition)
 
     def createMatchingCache(self, function_ids: List[int], allow_self_return: bool = False, previous: Optional[MatchingCache] = None) -> MatchingCache:
         # previous is accepted for interface compatibility; MemoryStorage serves from memory
@@ -842,13 +969,8 @@ class MemoryStorage(StorageInterface):
         cache_data["sample_id_to_func_ids"] = sample_to_func_ids
         return cache_data
 
-    def clearMatchingCache(self) -> None:
-        """no dedicated cache - no cleanup"""
-        return
-
     def getSampleIds(self) -> List[int]:
-        # TODO is deepcopy necessary?
-        return deepcopy(list(self._samples.keys()))
+        return list(self._samples)
 
     def getSamplesByFamilyId(self, family_id: int) -> Optional[List[SampleEntry]]:
         if family_id not in self._families:
@@ -856,8 +978,7 @@ class MemoryStorage(StorageInterface):
         return [self._samples[sample_id] for sample_id in self._samples if self._samples[sample_id].family_id == family_id]
 
     def getFamilyIds(self) -> List[int]:
-        # TODO is deepcopy necessary?
-        return deepcopy(list(self._families.keys()))
+        return list(self._families)
 
     def isSampleId(self, sample_id: int) -> bool:
         return sample_id in self._samples or sample_id in self._query_samples
@@ -907,11 +1028,15 @@ class MemoryStorage(StorageInterface):
         return None
 
     def addFamily(self, family_name: str) -> int:
+        return self.ensureFamily(family_name)[0]
+
+    def ensureFamily(self, family_name: str) -> Tuple[int, bool]:
         family_id = self.getFamilyId(family_name)
-        if family_id is None:
-            family_id = self._useCounter("families")
-            self._families[family_id] = FamilyEntry(family_name=family_name, family_id=family_id)
-        return family_id
+        if family_id is not None:
+            return family_id, False
+        family_id = self._useCounter("families")
+        self._families[family_id] = FamilyEntry(family_name=family_name, family_id=family_id)
+        return family_id, True
 
     def getFunctionsByIds(self, function_ids: List[int]) -> Dict[int, "FunctionEntry"]:
         function_entries = {}
@@ -936,7 +1061,7 @@ class MemoryStorage(StorageInterface):
         return None
 
     # TODO does this need to be more efficient?
-    def getFunctionsBySampleId(self, sample_id: int) -> Optional[List["FunctionEntry"]]:
+    def getFunctionsBySampleId(self, sample_id: int, with_xcfg: bool = True) -> Optional[List["FunctionEntry"]]:
         if sample_id in self._samples or sample_id in self._query_samples:
             function_ids = self._sample_id_to_function_ids[sample_id]
             function_entries = []
@@ -947,8 +1072,18 @@ class MemoryStorage(StorageInterface):
                     function_entry = self._functions[function_id]
                 function_entries.append(function_entry)
             # TODO is deepcopy necessary?
-            return deepcopy(function_entries)
+            # without disassembly: the memo hands each xcfg over as None instead of copying it
+            memo = {} if with_xcfg else {id(entry.xcfg): None for entry in function_entries if entry.xcfg is not None}
+            return deepcopy(function_entries, memo)
         return None
+
+    def getFunctionsBySampleIdInBatches(self, sample_id: int, batch_size: int = 1000) -> Iterator[List["FunctionEntry"]]:
+        if sample_id not in self._samples and sample_id not in self._query_samples:
+            return
+        functions = self._query_functions if sample_id < 0 else self._functions
+        function_ids = self._sample_id_to_function_ids[sample_id]
+        for start in range(0, len(function_ids), batch_size):
+            yield deepcopy([functions[function_id] for function_id in function_ids[start : start + batch_size]])
 
     def getFunctionIdsBySampleId(self, sample_id: int) -> Optional[List["int"]]:
         function_ids = None
@@ -989,8 +1124,13 @@ class MemoryStorage(StorageInterface):
                 entries[sample_id] = entry
         return entries
 
+    def getPresentSha256s(self, sha256s: Iterable[str]) -> Set[str]:
+        return {sha256 for sha256 in sha256s if isSha256(sha256) and sha256 in self._sample_by_sha256}
+
     def getSampleBySha256(self, sha256: str, is_query=False) -> Optional["SampleEntry"]:
         sample_entry = None
+        if not isinstance(sha256, str):
+            return None
         if is_query:
             # query_samples are not covered by the _sample_by_sha256 index
             for query_sample_entry in self._query_samples.values():
@@ -1036,7 +1176,8 @@ class MemoryStorage(StorageInterface):
         if function_id not in self._functions:
             return None
         pichash = self._functions[function_id].pichash
-        if pichash is None:
+        # 0 is what a function without a PicHash is stored with, and never indexed
+        if not pichash:
             return None
         return {pichash: deepcopy(self._pichashes[pichash])}
 
@@ -1045,7 +1186,7 @@ class MemoryStorage(StorageInterface):
         for function_id in function_ids:
             if function_id in self._functions:
                 pichash = self._functions[function_id].pichash
-                if pichash is None:
+                if not pichash:
                     continue
                 # a hash over MINHASH_PICHASH_MAX_MATCHES keeps its key with no holders, as in MongoDbStorage
                 pichashes[pichash] = deepcopy(self._pichashes[pichash]) if self._isPicHashWithinMatchCount(pichash) else set()
@@ -1076,15 +1217,20 @@ class MemoryStorage(StorageInterface):
         return None
 
     # -> Dict[function_id, Set[function_id]]
-    # TODO optimize or move to interface
-    def getCandidatesForMinHashes(self, function_id_to_minhash: Dict[int, "MinHash"], band_matches_required=1, band_df_cutoff=None) -> Dict[int, Set[int]]:
+    def getCandidatesForMinHashes(
+        self, function_id_to_minhash: Dict[int, "MinHash"], band_matches_required=1, band_df_cutoff=None, skips: Optional[BandDfSkips] = None
+    ) -> Dict[int, Set[int]]:
         candidates = {}
         for function_id, minhash in function_id_to_minhash.items():
-            candidates[function_id] = self.getCandidatesForMinHash(minhash, band_matches_required=band_matches_required, band_df_cutoff=band_df_cutoff)
+            candidates[function_id] = self._getCandidatesForMinHash(minhash, band_matches_required, band_df_cutoff, skips, function_id)
         return candidates
 
     # -> Set[function_id]
-    def getCandidatesForMinHash(self, minhash: "MinHash", band_matches_required=1, band_df_cutoff=None) -> Set[int]:
+    def getCandidatesForMinHash(self, minhash: "MinHash", band_matches_required=1, band_df_cutoff=None, skips: Optional[BandDfSkips] = None) -> Set[int]:
+        return self._getCandidatesForMinHash(minhash, band_matches_required, band_df_cutoff, skips, 0)
+
+    def _getCandidatesForMinHash(self, minhash: "MinHash", band_matches_required, band_df_cutoff, skips: Optional[BandDfSkips], function_id: int) -> Set[int]:
+        """getCandidatesForMinHash, with the query function `skips` counts the lookups under."""
         if not minhash.hasMinHash():
             return set()
         # as in MongoDbStorage: the job's cutoff, else STORAGE_BAND_DF_CUTOFF, and a posting list
@@ -1092,17 +1238,29 @@ class MemoryStorage(StorageInterface):
         cutoff = getattr(self._storage_config, "STORAGE_BAND_DF_CUTOFF", 0) if band_df_cutoff is None else band_df_cutoff
         candidates = {}
         band_hashes = self.getBandHashesForMinHash(minhash)
+        if skips is not None:
+            skips.addLookups(function_id, len(band_hashes))
+            # counting is free here, but the switch means the same on every backend
+            if not getattr(self._storage_config, "STORAGE_BAND_DF_COUNT_SKIPS", True):
+                skips.markUnmeasured("disabled")
+                skips = None
         for band_number, band_hash in sorted(band_hashes.items()):
-            if band_hash in self._bands[band_number] and (cutoff <= 0 or len(self._bands[band_number][band_hash]) <= cutoff):
-                for function_id in self._bands[band_number][band_hash]:
-                    if function_id not in candidates:
-                        candidates[function_id] = 0
-                    candidates[function_id] += 1
+            posting_list = self._bands[band_number].get(band_hash)
+            if posting_list is None:
+                continue
+            if cutoff > 0 and len(posting_list) > cutoff:
+                if skips is not None:
+                    skips.addSkipped((function_id,), len(posting_list))
+                continue
+            for candidate_id in posting_list:
+                if candidate_id not in candidates:
+                    candidates[candidate_id] = 0
+                candidates[candidate_id] += 1
         # reduce candidates based on banding requirements
         valid_candidates = set([])
-        for function_id, hit_count in candidates.items():
+        for candidate_id, hit_count in candidates.items():
             if hit_count >= band_matches_required:
-                valid_candidates.add(function_id)
+                valid_candidates.add(candidate_id)
         return valid_candidates
 
     def getUnhashedFunctions(self, function_ids: Optional[List[int]] = None, only_function_ids=False) -> List[Union[int, "FunctionEntry"]]:
@@ -1130,11 +1288,11 @@ class MemoryStorage(StorageInterface):
             self._functions[function_id].xcfg = {}
 
     def deleteXcfgForSampleId(self, sample_id: int) -> None:
-        for function_id, function_entry in self._functions.items():
-            if sample_id == function_entry.sample_id:
-                self._functions[function_id].xcfg = {}
+        if sample_id < 0:
+            return
+        for function_id in self._sample_id_to_function_ids.get(sample_id, []):
+            self._functions[function_id].xcfg = {}
 
-    # TODO dict of what?
     def getContent(self) -> Dict[str, Any]:
         content = {
             "families": {family_id: family.toDict() for family_id, family in self._families.items()},
@@ -1150,7 +1308,6 @@ class MemoryStorage(StorageInterface):
         }
         return content
 
-    # TODO dict of what?
     def setContent(self, content: Dict[str, Any]) -> None:
         self._families = {int(k): FamilyEntry.fromDict(v) for k, v in content["families"].items()}
         self._samples = {int(k): SampleEntry.fromDict(v) for k, v in content["samples"].items()}
@@ -1196,6 +1353,7 @@ class MemoryStorage(StorageInterface):
             self._bands[band_number][band_hash].append(minhash.function_id)
 
     def getUniqueBlocks(self, sample_ids: List[int], progress_reporter=None) -> Dict:
+        progress = UniqueBlocksProgressReporter.wrap(progress_reporter)
         # query once to get all blocks from the functions of our samples
         block_statistics: Dict[str, Any] = {
             "by_sample_id": {sample_id: {"sample_id": sample_id, "total_blocks": 0, "characteristic_blocks": 0, "unique_blocks": 0} for sample_id in sample_ids},
@@ -1204,6 +1362,9 @@ class MemoryStorage(StorageInterface):
         }
         candidate_picblockhashes: Dict[int, Dict[str, Any]] = {}
         wanted_sample_ids = set(sample_ids)
+        # a step per function would slow the loops noticeably, so each phase reports only once it is
+        # done, which is also when a terminated job is noticed
+        progress.start_phase("collect", 1)
         for function_id, entry in self._functions.items():
             sample_id = entry.sample_id
             # the blocks of the samples asked about only, as MongoDbStorage reads them; a block
@@ -1229,6 +1390,7 @@ class MemoryStorage(StorageInterface):
             for sample_id in entry["samples"]:
                 block_statistics["by_sample_id"][sample_id]["total_blocks"] += 1
         LOGGER.info(f"Found {len(candidate_picblockhashes)} candidate picblock hashes")
+        progress.start_phase("eliminate", 1)
         for functiond_id, entry in self._functions.items():
             sample_id = entry.sample_id
             if sample_id not in wanted_sample_ids:
@@ -1245,19 +1407,15 @@ class MemoryStorage(StorageInterface):
         LOGGER.info(f"Reduced to {len(candidate_picblockhashes)} unique picblock hashes")
         # iterate over candidates by function_id and extract instructions
         function_id_to_block_offsets = {}
+        progress.start_phase("score", 1)
         for picblockhash, entry in candidate_picblockhashes.items():
             candidate_picblockhashes[picblockhash]["samples"] = sorted(list(entry["samples"]))
             # we calculate the score for this block as 80% of how well it covers the samples and 20% how far its size is away from an "ideal" signature block
-            sample_score = 100.0 * len(entry["samples"]) / len(sample_ids)
-            length_score = 100.0
-            if entry["length"] < 7:
-                length_score = 100.0 - (100.0 * (7 - entry["length"]) / 7)
-            elif entry["length"] > 10:
-                length_score = 100.0 * (1 / (entry["length"] - 10))
-            candidate_picblockhashes[picblockhash]["score"] = 0.8 * sample_score + 0.2 * length_score
+            candidate_picblockhashes[picblockhash]["score"] = blockScore(len(entry["samples"]), len(sample_ids), entry["length"])
             if entry["function_id"] not in function_id_to_block_offsets:
                 function_id_to_block_offsets[entry["function_id"]] = []
             function_id_to_block_offsets[entry["function_id"]].append((entry["offset"], picblockhash))
+        progress.start_phase("extract", 1)
         for function_id, entry in self._functions.items():
             if function_id not in function_id_to_block_offsets.keys():
                 continue
@@ -1273,6 +1431,9 @@ class MemoryStorage(StorageInterface):
                 if block_instructions is None:
                     continue
                 candidate_picblockhashes[picblockhash]["instructions"] = block_instructions
+        # called directly rather than by Worker.getUniqueBlocks, which finishes its own
+        if progress is not progress_reporter:
+            progress.finish()
         return {"statistics": block_statistics, "unique_blocks": candidate_picblockhashes}
 
     def rebuildPicBlockHashIndex(self, progress_reporter=None) -> int:
@@ -1339,30 +1500,36 @@ class MemoryStorage(StorageInterface):
         }
 
     def rebuildMinhashBandIndex(self, progress_reporter=None):
-        # TODO while minhashes are considerably small, there is a still chance that the
-        # sum of all minhashes will eventually exceed available memory on a given system.
-        # in this case we can start doing batches in our database interation already
-        minhashes = []
-        # get all minhash objects from all functions
-        for function_id, function_entry in self._functions.items():
-            if function_entry.minhash:
-                minhash_obj = function_entry.getMinHash(self._minhash_config.MINHASH_SIGNATURE_BITS)
-                minhashes.append(minhash_obj)
+        # Collect the entries first, for the progress total, without constructing MinHash objects; the
+        # bands are then fed from this snapshot, not from the dict a concurrent writer may change. As in
+        # MongoDbStorage, leave out any minhash of another length than the configured signature, which
+        # would fail the rebuild after the bands were reset. Not _hasBandableLength: that also admits a
+        # longer one.
+        signature_bytes = self._minhash_config.MINHASH_SIGNATURE_LENGTH * (1 if self._minhash_config.MINHASH_SIGNATURE_BITS <= 8 else 4)
+        num_skipped = 0
+        bandable_entries = []
+        for function_entry in list(self._functions.values()):
+            if function_entry.minhash and len(function_entry.minhash) != signature_bytes:
+                num_skipped += 1
+            elif function_entry.minhash:
+                bandable_entries.append(function_entry)
+        num_minhashes = len(bandable_entries)
+        if num_skipped:
+            LOGGER.warning("Left %d functions out of the band index, their minhashes are not %d bytes long; recalculating minhashes indexes them.", num_skipped, signature_bytes)
         # drop band collections
         # recreate indices for band collections
         for band_id in range(self._storage_config.STORAGE_NUM_BANDS):
             self._bands[band_id] = {}
-        # re-add minhashes in batches
-        batch_size = self._minhash_config.MINHASH_BAND_REBUILD_WORK_PACKAGE_SIZE
+        # re-add minhashes in batches, decoding one work package at a time
+        batch_size = max(1, self._minhash_config.MINHASH_BAND_REBUILD_WORK_PACKAGE_SIZE)
         if progress_reporter:
-            progress_reporter.set_total((len(minhashes) // batch_size) + 1)
-        for minhash_batch in zip_longest(*[iter(minhashes)] * batch_size):
-            minhash_batch = [mh for mh in minhash_batch if mh is not None]
-            for mh in minhash_batch:
+            progress_reporter.set_total((num_minhashes + batch_size - 1) // batch_size)
+        for offset in range(0, num_minhashes, batch_size):
+            for mh in [entry.getMinHash(self._minhash_config.MINHASH_SIGNATURE_BITS) for entry in bandable_entries[offset : offset + batch_size]]:
                 self._addMinHashToBands(mh)
             if progress_reporter:
                 progress_reporter.step()
-        return len(minhashes)
+        return num_minhashes
 
     ##### helpers for search ######
 
