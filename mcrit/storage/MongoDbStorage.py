@@ -354,7 +354,7 @@ class MongoDbStorage(StorageInterface):
                 self._getDb()[self._PICHASH_COUNT_COLLECTION].delete_many({})
                 self._setPicHashCountIndexComplete(True)
         self._getDb()["samples"].create_index("sample_id")
-        self._getDb()["samples"].create_index("sha256")
+        self._ensureUniqueSampleSha256()
         self._getDb()["samples"].create_index("family_id")
         # the stale-minhash count on /status is a distinct plus a count over this field (#142)
         self._getDb()["samples"].create_index("minhash_smda_version")
@@ -479,6 +479,65 @@ class MongoDbStorage(StorageInterface):
     def _findDuplicateFamilyNames(self) -> List[str]:
         pipeline = [{"$group": {"_id": "$family_name", "count": {"$sum": 1}}}, {"$match": {"count": {"$gt": 1}}}, {"$sort": {"_id": 1}}]
         return [row["_id"] for row in self._getDb()["families"].aggregate(pipeline)]
+
+    def _ensureUniqueSampleSha256(self) -> None:
+        """Index samples by sha256 as unique, so that two submissions of one binary at the same moment
+        cannot both store it: the later insert is refused and answered as a sample that existed. Both
+        had passed the lookup before either inserted, so the lookup alone never closed that window. As
+        for family names, a database that holds a sha256 twice already cannot have the index: the
+        duplicates are logged as an error, nothing is deleted, and samples are stored as before."""
+        samples = self._getDb()["samples"]
+        # the same build as _ensureUniqueFamilyNames: an older instance has the index without the
+        # constraint, and a concurrent start may be replacing it, so it is tried a second time
+        for _ in range(2):
+            indexes = samples.index_information()
+            if indexes.get("sha256_1", {}).get("unique"):
+                return
+            duplicates = self._findDuplicateSampleSha256s()
+            if duplicates:
+                break
+            if "sha256_1" in indexes:
+                with contextlib.suppress(OperationFailure):
+                    samples.drop_index("sha256_1")
+            with contextlib.suppress(OperationFailure):
+                samples.create_index("sha256", unique=True)
+        else:
+            indexes = samples.index_information()
+            if indexes.get("sha256_1", {}).get("unique"):
+                return
+            duplicates = self._findDuplicateSampleSha256s()
+        if "sha256_1" not in indexes:
+            samples.create_index("sha256")
+        if duplicates:
+            LOGGER.error(
+                "Samples are stored more than once by sha256, so two submissions of one binary at the same moment can both store it. Delete all but one sample of each (sha256: sample ids): %s.",
+                duplicates,
+            )
+        else:
+            LOGGER.warning("Sample sha256s could not be indexed as unique, another process starting may have been building the index. The next start tries again.")
+
+    def _findDuplicateSampleSha256s(self) -> Dict[str, List[int]]:
+        pipeline = [
+            {"$group": {"_id": "$sha256", "count": {"$sum": 1}, "sample_ids": {"$push": "$sample_id"}}},
+            {"$match": {"count": {"$gt": 1}}},
+            {"$sort": {"_id": 1}},
+        ]
+        return {row["_id"]: sorted(row["sample_ids"]) for row in self._getDb()["samples"].aggregate(pipeline)}
+
+    def _insertSampleDocument(self, sample_document: Dict) -> bool:
+        """Insert a sample, or answer False when the unique index finds its sha256 stored already: another
+        writer stored the same binary since this one looked it up. Any other failure is raised as
+        _dbInsert raises it."""
+        try:
+            self._getDb()["samples"].insert_one(self._toBinary(sample_document))
+        except DuplicateKeyError as exc:
+            if (exc.details or {}).get("keyPattern") == {"sha256": 1}:
+                return False
+            raise ValueError("Database insert failed.") from exc
+        except Exception:
+            self._dbLogError('Database insert for collection "samples" failed.', details={"traceback": traceback.format_exc().split("\n")})
+            raise ValueError("Database insert failed.")
+        return True
 
     def _removeCounterDuplicates(self) -> None:
         # one-off cleanup for #105: releases before 1.6.2 upserted a fresh {name, value: 1} document on every
@@ -1879,10 +1938,16 @@ class MongoDbStorage(StorageInterface):
             self._dbInsertMany("query_functions", function_dicts)
         else:
             if not self.getSampleBySha256(smda_report.sha256):
-                family_id = self.addFamily(smda_report.family or "")
+                family_id, is_family_created = self.ensureFamily(smda_report.family or "")
                 sample_entry = SampleEntry(smda_report, sample_id=self._useCounter("samples"), family_id=family_id, sha256_verified=sha256_verified)
                 # its hashes are computed right here, by the running smda and picblocks
-                self._dbInsert("samples", {**sample_entry.toDict(), "pichash_smda_version": SmdaConfig().VERSION, "picblockhash_version": PICBLOCKS_VERSION})
+                if not self._insertSampleDocument({**sample_entry.toDict(), "pichash_smda_version": SmdaConfig().VERSION, "picblockhash_version": PICBLOCKS_VERSION}):
+                    # another writer stored the same binary since the lookup above. Nothing but the
+                    # family can have been written yet: one created here for this sample goes again
+                    LOGGER.warning("Sample %s was stored by another writer meanwhile, skipping.", smda_report.sha256)
+                    if is_family_created:
+                        self.discardImportedFamily(family_id)
+                    return None
                 function_ids = []
                 try:
                     # filed: the family must still have its document, which a failed import may have
@@ -1923,7 +1988,9 @@ class MongoDbStorage(StorageInterface):
             sample_entry.sample_id = sample_id
             # whatever the export says: this instance has never seen the sample's bytes (#270)
             sample_entry.sha256_verified = False
-            self._dbInsert("samples", sample_entry.toDict())
+            if not self._insertSampleDocument(sample_entry.toDict()):
+                LOGGER.warning("Sample %s was stored by another writer meanwhile, skipping.", sample_entry.sha256)
+                return None
             # the caller learns of the sample only once this returns, so one that fails after the
             # insert - a family counter that overflows, say - is removed here, or it would stay. Its
             # functions are counted as they are imported, not by the statistics the export states

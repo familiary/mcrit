@@ -258,6 +258,17 @@ reasoning is still at hand, rather than reconstructing it from the commit log at
 
 ### Fixed
 
+- **Two submissions of one binary at the same moment store it once.** Both passed the sha256 lookup
+  before either inserted, and both stored the sample: a production instance held one binary twice,
+  each copy in a family of its own under the same name, and the copies matched each other at 100%.
+  On MongoDB, `samples.sha256` gets a unique index. The sample document is inserted before anything
+  else of it, so the later insert is refused before it writes functions, and a family created only
+  for it is removed again. `addReport` answers it as the sample that existed, labels merged as for a
+  known sample; a binary submission answers with the stored sample, and an import skips it as present.
+  A database that holds a sha256 twice already cannot get the index: it logs an error at startup
+  naming each sha256 with its sample ids and deletes nothing. Delete all but one sample of each
+  (`DELETE /samples/{id}`), and the next start creates the index.
+
 - **`POST /import` answers 400 for an export it refuses, and stores nothing of it (#266).** An
   export of another shingler or MinHash configuration, or of a version that is too old, was answered
   with 200 and `data: null`, which a client could not tell from success (`McritClient` with
