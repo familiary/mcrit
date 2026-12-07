@@ -15,6 +15,41 @@ reasoning is still at hand, rather than reconstructing it from the commit log at
 
 ## [Unreleased]
 
+## [1.17.0] - 2026-12-07
+
+**Minor release: hardened imports and requests, a server that listens on loopback by default, and
+matching reports without duplicate PicHash pairs.** Matching *scores and aggregation* are unchanged at
+default configuration, but per-function match lists change (below), so cached reports recompute once.
+
+- **Listening address (#264).** The server binds `127.0.0.1:8000` by default (was `0.0.0.0:8000`).
+  A deployment that serves other hosts or containers - docker-mcrit with MCRITweb, for one - needs
+  `MCRIT_SERVER_BIND=0.0.0.0:8000` or `BIND` set in its `GunicornConfig.py`, or the clients lose the
+  backend. `MCRIT_ALLOWED_HOSTS` restricts which `Host` a browser request may name.
+- **Matching reports (`RESULTS_VERSION` 2 -> 4).** Per-function match lists no longer repeat a match
+  for every copy of a function that shares its PicHash (#269); aggregation, sample summaries and the
+  matched functions are unchanged. PicHash 0 is "no PicHash" and no longer matches (#265, #305).
+  Unique-blocks YARA rules break ties deterministically (#284). Reports record what the band df
+  cutoff skipped (`info.matching.candidate_generation`, #303). Cached reports recompute once.
+- **Requests that are now refused or bounded:** a cross compare over 1,000 samples (400); imports
+  above 20 times their request body (or 64 MiB) when decompressed, or holding values MongoDB cannot
+  store, or family actors that are not a list (400, nothing stored); unknown job, result and sample
+  ids answer 404 instead of 200 with `null` (#266, #268, #291, #295, #304, #305).
+- **Imports** that fail while storing roll back everything they wrote (#304), and run one sample at
+  a time with bounded memory (#309). A server process that dies mid-import still leaves the samples
+  stored so far; delete them and import again.
+- **New settings, all with defaults:** `QUEUE_WORKER_JOB_TIMEOUT` (3600 s, plain `mcrit worker`
+  only), `QUEUE_TRANSIENT_JOB_RETENTION_SECONDS` (0, off), `STORAGE_BAND_DF_COUNT_SKIPS` (`True`).
+- **New routes:** `POST /jobs/{job_id}/rerun` (#311) and `POST /delete_orphaned_sample_binaries`
+  (#312). `GET /complete_minhashes` now also finishes deferred samples (#298).
+- **First start** builds unique indexes on `families.family_name` (#304) and `samples.sha256`. A
+  database holding a family name or a sha256 twice keeps the plain index and logs an ERROR naming
+  them, at every start: merge or rename the families, delete all but one sample of each sha256, and
+  the next start builds the index. Also new: indexes on `samples.minhash_pending.smda_version` and
+  the queue's `(payload.method, finished_at)`. On a corpus of 11.7M functions the first start took
+  0.1 s.
+- **Clients:** `raw_responses` returns the `Response` for ten more `McritClient` methods (#183);
+  `client submit --smda` no longer re-uploads the report of a known sample (#286).
+
 ### Added
 
 - **Four opt-in options for the unique-blocks cover** ([#283]), the other directions the issue
