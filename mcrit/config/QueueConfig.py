@@ -30,6 +30,11 @@ class QueueConfig(ConfigInterface):
     QUEUE_TRANSIENT_JOB_RETENTION_SECONDS: int = 0
     # timeout in seconds for child processes spawned by SpawningWorker
     QUEUE_SPAWNINGWORKER_CHILDREN_TIMEOUT: int = 60 * 60
+    # Seconds after which the claim a job holds on a sample whose analysis it replaces by its
+    # uploaded binary's counts as abandoned, so that another upload takes it over (#270). The claim
+    # of a job the queue shows finished or failed is taken over at once; this is for one it still
+    # shows running, such as a job whose worker died before the queue noticed.
+    QUEUE_VERIFICATION_CLAIM_TIMEOUT: int = 60 * 60
     # timeout in seconds for a job run by a plain `mcrit worker`, 0 for none: its heartbeat keeps a job
     # claimed however long it runs, so nothing else frees the worker from a job that does not end. A
     # job over it fails and is retried like any failing job. Applies to the jobs that read the index and
