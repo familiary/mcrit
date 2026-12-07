@@ -11,6 +11,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 from smda.common.SmdaReport import SmdaReport
+from smda.SmdaConfig import SmdaConfig
 
 from mcrit.config.McritConfig import McritConfig
 from mcrit.config.MinHashConfig import MinHashConfig
@@ -340,6 +341,38 @@ class SampleVerificationTest(TestCase):
         # the claim went with the failure: the next upload replaces the sample
         self.assertEqual("replaced", self._upload(self._report(changed=CHANGED_OFFSETS))["verification"]["status"])
 
+    def testAReplacedSampleAwaitsItsMinHashesUntilTheyAreComputed(self):
+        """Its new functions are unhashed. Should hashing them fail after the swap, the job's retry
+        finds the sample verified and hashes nothing, so GET /complete_minhashes has to find it."""
+        sample_id = self._addReported().sample_id
+        self.assertNotIn(sample_id, self.storage.getSamplesWithPendingMinHashes(SmdaConfig().VERSION))
+        with patch.object(Worker, "updateMinHashesForSample", side_effect=RuntimeError("smda cannot rebuild a function")):
+            with self.assertRaises(RuntimeError):
+                self._upload(self._report())
+        self.assertIn(sample_id, self.storage.getSamplesWithPendingMinHashes(SmdaConfig().VERSION))
+        self._worker().updateMinHashesForSample(sample_id)
+        self.assertNotIn(sample_id, self.storage.getSamplesWithPendingMinHashes(SmdaConfig().VERSION))
+
+    def testAnImportRollbackTakesBackASampleAnUploadHasOnlyClaimed(self):
+        """An imported sample is unverified, so a binary upload may claim it while the import is
+        still under way. Before its swap begins, the upload has written nothing under the sample:
+        the rollback takes the claim over, as deleteSample would, and the upload stops."""
+        sample_entry = self._addReported()
+        result = self._upload(self._report(), while_disassembling=lambda: self.storage.discardImportedSample(sample_entry))
+        self.assertEqual("sample_deleted", result["verification"]["status"])
+        self.assertIsNone(self.storage.getSampleById(sample_entry.sample_id))
+        self._assertConsistent()
+
+    def testAnImportRollbackLeavesASampleAnUploadReplaced(self):
+        sample_entry = self._addReported()
+        self._upload(self._report())
+        self.storage.discardImportedSample(sample_entry)
+        stored = self.storage.getSampleById(sample_entry.sample_id)
+        assert stored is not None
+        self.assertIs(True, stored.sha256_verified)
+        self.assertEqual(10, len(self._functions(sample_entry.sample_id)))
+        self._assertConsistent()
+
     def testAVerifiedSampleIsNotReplaced(self):
         sample_entry = self._addReported(sha256_verified=True)
         worker = self._worker()
@@ -506,6 +539,15 @@ class MongoSampleVerificationTest(SampleVerificationTest):
     def _assertConsistent(self):
         super()._assertConsistent()
         self.assertEqual(0, self.storage._getDb().samples.count_documents({"verification": {"$exists": True}}))
+
+    def testAnImportRollbackLeavesASampleWhoseSwapHasBegun(self):
+        """Past that point the swap's writes are under the sample, counted by what it recorded: not
+        the import's to take back. The next upload of the binary finishes the swap."""
+        sample_entry = self._addReported()
+        self.storage._getDb().samples.update_one({"sample_id": sample_entry.sample_id}, {"$set": {"verification": {"token": "dead", "swap": {"started": {}}}}})
+        self.storage.discardImportedSample(sample_entry)
+        self.assertIsNotNone(self.storage.getSampleById(sample_entry.sample_id))
+        self.assertEqual(10, len(self._functions(sample_entry.sample_id)))
 
     def testAReplacementInterruptedMidSwapIsFinishedByTheNextUpload(self):
         from mcrit.storage.MongoDbStorage import MongoDbStorage

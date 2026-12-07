@@ -78,6 +78,13 @@ class VerifyCorpusTest(TestCase):
         self.db.samples.update_one({"sample_id": self.uploaded.sample_id}, {"$unset": {"sha256_verified": ""}})
         self.assertEqual({"true": 0, "false": 1, "null": 1}, self._check()[1]["samples_by_sha256_verified"])
 
+    def testASampleWhoseReportStatesNoFunctionCountPasses(self):
+        """A report without statistics is stored as it is; that it states no count is no problem."""
+        self.db.samples.update_one({"sample_id": self.uploaded.sample_id}, {"$unset": {"statistics": ""}})
+        exit_code, result = self._check()
+        self.assertEqual(0, result["checks"]["function_count_mismatches"]["count"])
+        self.assertEqual(([], 0), (result["problems"], exit_code))
+
     def testEachSeededProblemIsReported(self):
         db = self.db
         reported_id, uploaded_id = self.reported.sample_id, self.uploaded.sample_id

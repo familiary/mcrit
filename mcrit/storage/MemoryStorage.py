@@ -345,6 +345,8 @@ class MemoryStorage(StorageInterface):
         # the new functions are unhashed, whatever escaper hashed the old ones
         self._minhash_versions.pop(sample_id, None)
         self._minhash_shingler_revisions.pop(sample_id, None)
+        # and awaiting them, as a newly added sample is (#298)
+        self._minhash_pending[sample_id] = (SmdaConfig().VERSION, MINHASH_SHINGLER_REVISION)
         self._updateFamilyStats(family_id, 0, len(new_function_entries) - len(old_function_ids), 0)
         del self._verification_claims[sample_id]
         self._updateDbState()
@@ -800,6 +802,13 @@ class MemoryStorage(StorageInterface):
         # only the sample this entry was imported as, as MongoDbStorage does
         if stored is None or stored.sha256 != sample_entry.sha256:
             return
+        # and not one a binary upload has replaced (#270), as MongoDbStorage does. A swap here is one
+        # call, never half done, so an upload that holds a claim has only disassembled or staged: it
+        # loses the claim and its staging, and stops at its next step
+        if stored.sha256_verified is True:
+            LOGGER.warning("Sample %d was verified while it was imported; the failed import leaves it in place.", sample_id)
+            return
+        self._verification_claims.pop(sample_id, None)
         num_functions_discarded = 0
         for function_id in self._sample_id_to_function_ids.pop(sample_id, []):
             function_entry = self._functions.pop(function_id, None)

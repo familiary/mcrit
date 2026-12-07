@@ -1424,6 +1424,9 @@ class MongoDbStorage(StorageInterface):
         self._deleteFunctionsCounted(old_functions)
         # 5. the sample takes the new analysis, and is verified
         sample_update = {**staged_analysis, "sha256_verified": True, "pichash_smda_version": SmdaConfig().VERSION, "picblockhash_version": PICBLOCKS_VERSION}
+        # awaiting its minhashes, as a newly added sample is (#298): should hashing them fail after
+        # the swap, GET /complete_minhashes finishes the sample rather than leaving it stale
+        sample_update["minhash_pending"] = {"smda_version": SmdaConfig().VERSION, "shingler_revision": MINHASH_SHINGLER_REVISION}
         if filename is not None:
             sample_update["filename"] = filename
         if version is not None:
@@ -2581,8 +2584,30 @@ class MongoDbStorage(StorageInterface):
         sample_id = sample_entry.sample_id
         # only the sample this entry was imported as: an entry importSampleEntry skipped still
         # carries the id it had elsewhere, which here may well be another sample's
-        if self._getDb().samples.find_one({"sample_id": sample_id, "sha256": sample_entry.sha256}, {"_id": 1}) is None:
+        imported = {"sample_id": sample_id, "sha256": sample_entry.sha256}
+        # and not one a binary upload has replaced, or has begun to swap (#270): an imported sample
+        # is unverified, so an upload may replace it while the import is still under way, and what
+        # its swap wrote is not this import's to take back. An upload that has only claimed the
+        # sample, to disassemble or stage, loses the claim here as it would to deleteSample, and
+        # its staging goes; it stops at its next step. The claim is one an upload never takes over
+        claimed = self._getDb().samples.find_one_and_update(
+            {**imported, "sha256_verified": {"$ne": True}, "verification.swap": {"$exists": False}, "verification.deleting": {"$ne": True}},
+            {
+                "$set": {
+                    "verification.token": f"discardImportedSample:{uuid.uuid4()}",
+                    "verification.deleting": True,
+                    "verification.claimed_at": datetime.datetime.now(datetime.UTC),
+                }
+            },
+            projection={"_id": 0, "verification": 1},
+        )
+        if claimed is None:
+            if self._getDb().samples.find_one(imported, {"_id": 1}) is not None:
+                LOGGER.warning("Sample %d was verified, or claimed by a swap or a deletion, while it was imported; the failed import leaves it in place.", sample_id)
             return
+        staging_id = (claimed.get("verification") or {}).get("staging_id")
+        if staging_id is not None:
+            self._discardStaging(staging_id)
         # the indexes are read from the functions, so before they go, as in deleteSample: the band
         # entries - pulling those a failed addMinHashes never pushed changes nothing - the
         # picblockhash index, and the pichash counts, taken out at most once. The import counts its

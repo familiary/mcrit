@@ -142,7 +142,7 @@ Without it, the only route is re-submitting every sample.
 ## Checking a corpus for older data
 
 Later releases stopped letting in records that older ones accepted (#265, #266, #270): reports with
-a `statistics.num_functions` that is not their function count, MinHashes of another signature
+a `statistics.num_functions` that is not their function count (a report stating none is fine), MinHashes of another signature
 length, imports attaching functions to the wrong sample. Upgrading does not touch what is already
 stored. A read-only check reports it:
 

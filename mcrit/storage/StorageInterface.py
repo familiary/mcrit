@@ -1390,9 +1390,10 @@ class StorageInterface:
         raise NotImplementedError
 
     def getSamplesWithPendingMinHashes(self, threshold_version: str) -> List[int]:
-        """The samples nothing has finished since they were stored - submitted with deferred
-        hashing, or still waiting for (or having lost) their minhash job - by an smda at or above
-        the escaper compatibility threshold and the running shingler revision.
+        """The samples nothing has finished since they were stored or their analysis was replaced
+        by their binary's (#306) - submitted with deferred hashing, or still waiting for (or having
+        lost) their minhash job - by an smda at or above the escaper compatibility threshold and
+        the running shingler revision.
         setMinHashVersionForSamples with finish_pending ends a sample's wait; imported samples and
         those stored before the marker existed never wait."""
         raise NotImplementedError

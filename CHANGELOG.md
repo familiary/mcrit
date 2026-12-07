@@ -18,18 +18,19 @@ reasoning is still at hand, rather than reconstructing it from the commit log at
 ### Added
 
 - **`python -m mcrit.migrations.verify_corpus` checks a corpus for data older releases let in (#270,
-  #306).** It writes nothing. It reports samples whose stored functions do not number their
-  `statistics.num_functions`, functions without a sample or of another family than their sample's,
-  MinHashes of another length than the configured signature, and stored binaries whose sha256 is not
-  their sample's (`--hash-binaries` hashes the bytes instead of trusting the recorded hash). It also
-  reports family counters that disagree with samples and functions, replacements an upload left
-  unfinished, deletions that died after claiming their sample, and staged documents no sample
-  records any more, and counts samples by `sha256_verified`. It prints JSON and exits with 1 when it
-  finds a problem, like `migrate_xcfg_split --mode verify`. It runs one aggregation over
-  `functions`, projected to three fields before grouping by sample, and projected scans of the rest.
-  It never reads disassembly, and its memory grows with the number of samples, not functions: on a
-  synthetic corpus of 3M functions in 12,000 samples it took 5.7 s and 92 MB, against 2.2 s for 1M.
-  See [docs/migration-v1.7.0.md](docs/migration-v1.7.0.md#checking-a-corpus-for-older-data).
+  #306).** It writes nothing. It reports samples whose stored functions do not number the
+  `statistics.num_functions` their report states, functions without a sample or of another family
+  than their sample's, MinHashes of another length than the configured signature, and stored
+  binaries whose sha256 is not their sample's (`--hash-binaries` hashes the bytes instead of
+  trusting the recorded hash). It also reports family counters that disagree with samples and
+  functions, replacements an upload left unfinished, deletions that died after claiming their
+  sample, and staged documents no sample records any more, and counts samples by `sha256_verified`.
+  It prints JSON and exits with 1 when it finds a problem, like `migrate_xcfg_split --mode verify`.
+  It runs one aggregation over `functions`, projected to three fields before grouping by sample, and
+  projected scans of the rest. It never reads disassembly, and its memory grows with the number of
+  samples, not functions: on a synthetic corpus of 3M functions in 12,000 samples it took 5.7 s and
+  92 MB, against 2.2 s for 1M. See
+  [docs/migration-v1.7.0.md](docs/migration-v1.7.0.md#checking-a-corpus-for-older-data).
 
 ### Changed
 
@@ -63,14 +64,16 @@ reasoning is still at hand, rather than reconstructing it from the commit log at
   first, so that a job under way stops: a sample deleted meanwhile stays deleted, and the result
   says `sample_deleted`. Only a deletion that lands while the job copies the new functions in, with
   the job dying before it checks its claim again, can leave functions under the deleted sample id;
-  `verify_corpus` lists them under `functions_without_sample`. NOTE that an IDA plugin report has a
-  function set of its own: labels on functions smda does not find at the same offset are dropped,
-  and counted in the result. On 76 Malpedia binaries of 26 families, against their smda 5.0.1
-  disassembly, smda 4.8.0 and 4.9.0 reports agreed to at least 0.992 and 5.0.1 with tail call
-  resolution to at least 0.942, while the report of another sample of the same family agreed to at
-  most 0.264. Offsets are compared from the base address: disassembled at bases 0x1000000 and
-  0x10000000 higher, an icedid dump kept all 170 of its PicHashes at the same relative offsets, a
-  conti dump 246 of 250.
+  `verify_corpus` lists them under `functions_without_sample`. An import that fails and rolls back
+  leaves a sample in place that an upload meanwhile replaced or began to swap, as the swap's writes
+  are not the import's to take back; an upload that has only claimed the sample stops. NOTE that an
+  IDA plugin report has a function set of its own: labels on functions smda does not find at the
+  same offset are dropped, and counted in the result. On 76 Malpedia binaries of 26 families,
+  against their smda 5.0.1 disassembly, smda 4.8.0 and 4.9.0 reports agreed to at least 0.992 and
+  5.0.1 with tail call resolution to at least 0.942, while the report of another sample of the same
+  family agreed to at most 0.264. Offsets are compared from the base address: disassembled at bases
+  0x1000000 and 0x10000000 higher, an icedid dump kept all 170 of its PicHashes at the same relative
+  offsets, a conti dump 246 of 250.
 
 ## [1.17.0] - 2026-12-07
 

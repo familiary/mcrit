@@ -115,7 +115,8 @@ def verify_corpus(db, signature_length: int, signature_bits: int, max_examples: 
             if verification.get("staging_id") is not None:
                 recorded_staging_ids.add(verification["staging_id"])
             if verification.get("deleting"):
-                # deleteSample claims a sample first; a sample still there was not deleted to the end
+                # deleteSample and an import's rollback claim a sample first; a sample still there was
+                # not deleted to the end
                 unfinished_deletions.add(document["sample_id"])
                 continue
             # a claim is normal while an upload's job runs; a swap begun is finished within seconds,
@@ -148,7 +149,8 @@ def verify_corpus(db, signature_length: int, signature_bits: int, max_examples: 
     function_count_mismatches = Examples(max_examples)
     for sample_id, (_, _, _, num_stated) in samples.items():
         num_stored = counted_functions.get(sample_id, 0)
-        if num_stated != num_stored:
+        # a report without statistics states no count, and 1.17.0 stores such samples as they are
+        if num_stated is not None and num_stated != num_stored:
             function_count_mismatches.add({"sample_id": sample_id, "statistics_num_functions": num_stated, "stored_functions": num_stored})
 
     binary_mismatches = Examples(max_examples)
