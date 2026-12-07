@@ -9,6 +9,7 @@ import requests
 from smda.common.SmdaReport import SmdaReport
 from smda.Disassembler import Disassembler
 
+from mcrit.config.SmdaConfigFactory import createSmdaConfig
 from mcrit.queue.LocalQueue import Job
 from mcrit.storage.FamilyEntry import FamilyEntry
 from mcrit.storage.FunctionEntry import FunctionEntry
@@ -798,7 +799,7 @@ class McritClient:
     ) -> Optional[str]:
         """Match a memory dump mapped at ``base_address`` against the corpus: disassembled with the local smda and sent to POST /query, or with ``disassemble_locally=False`` sent to POST /query/binary/mapped/{base_address} for the server to disassemble. Matching parameters as for requestMatchesForSmdaReport. Answers the job id, None when local disassembly failed."""
         if disassemble_locally:
-            disassembler = Disassembler()
+            disassembler = Disassembler(createSmdaConfig())
             smda_report = disassembler.disassembleBuffer(binary, base_address)
             if smda_report.status == "error":
                 return None
@@ -835,7 +836,7 @@ class McritClient:
     ) -> Optional[str]:
         """Match a file against the corpus: disassembled with the local smda and sent to POST /query, or with ``disassemble_locally=False`` sent to POST /query/binary for the server to disassemble. Matching parameters as for requestMatchesForSmdaReport. Answers the job id, None when local disassembly failed."""
         if disassemble_locally:
-            disassembler = Disassembler()
+            disassembler = Disassembler(createSmdaConfig())
             smda_report = disassembler.disassembleUnmappedBuffer(binary)
             if smda_report.status == "error":
                 return None
