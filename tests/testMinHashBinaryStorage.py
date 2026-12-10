@@ -439,6 +439,36 @@ class MinHashBinaryStorageTest(unittest.TestCase):
     def test_deleting_a_sample_with_hex_minhashes_removes_its_band_entries(self):
         self._assertDeletingRemovesBandEntries(as_hex=True)
 
+    def test_the_minhash_repair_keeps_binary_minhashes_it_cannot_rehash(self):
+        # a function without disassembly cannot be rehashed, so the repair keeps its minhash and
+        # bands it again; binary and hex kept minhashes have to band the same
+        reference = self._binaryReference()
+        kept = sorted(reference)[:6]
+        database = self.storage._getDb()
+        database.xcfg.delete_many({"_id": {"$in": kept}})
+        self.functions.update_many({"function_id": {"$in": kept}}, {"$unset": {"_xcfg": ""}})
+        self._rewriteAsHex(kept[::2])
+
+        self.storage.deleteRehashableMinHashes()
+
+        for function_id in kept:
+            self.assertEqual(reference[function_id], self.storage._minHashFromStorage(self.functions.find_one({"function_id": function_id})["minhash"]), function_id)
+        self.assertEqual(len(kept), len(set(kept) & {fid for ids in self._bandContents().values() for fids in ids.values() for fid in fids}))
+        dropped = [function_id for function_id in reference if function_id not in set(kept)]
+        self.assertEqual(len(dropped), self.functions.count_documents({"function_id": {"$in": dropped}, "minhash": ""}))
+
+    def test_add_minhashes_stores_binary(self):
+        # rewritten with new signatures, as a re-hash would: one stored as hex before, one as binary
+        targets = self.hashed_ids[:2]
+        self._rewriteAsHex(targets[:1])
+        signatures = {function_id: bytes((function_id + offset) % 256 for offset in range(self.signature_bytes)) for function_id in targets}
+        minhashes = [MinHash(function_id, signature, minhash_bits=self.config.MINHASH_CONFIG.MINHASH_SIGNATURE_BITS) for function_id, signature in signatures.items()]
+        self.storage.addMinHashes(minhashes, keep_composition=True)
+        for function_id, signature in signatures.items():
+            stored = self.functions.find_one({"function_id": function_id})["minhash"]
+            self.assertIs(bytes, type(stored), function_id)
+            self.assertEqual(signature, stored)
+
     # export and import
 
     def test_exports_carry_hex_and_imports_store_binary(self):

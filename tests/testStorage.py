@@ -2,11 +2,15 @@ import hashlib
 import json
 import logging
 import os
+from copy import deepcopy
+from datetime import UTC, datetime, timedelta
 from unittest import TestCase, main
 from unittest.mock import patch
 
 import pytest
+from bson import ObjectId
 from bson import encode as bson_encode
+from pymongo.collection import Collection
 from smda.common.SmdaReport import SmdaReport
 
 from mcrit.config.McritConfig import McritConfig
@@ -20,7 +24,7 @@ from mcrit.index.SearchQueryParser import SearchQueryParser
 from mcrit.minhash.MinHash import MinHash
 from mcrit.storage.FunctionEntry import FunctionEntry
 from mcrit.storage.MongoDbStorage import MongoDbStorage
-from mcrit.storage.SampleEntry import SampleEntry
+from mcrit.storage.SampleEntry import TIMESTAMP_FORMAT, SampleEntry
 from mcrit.storage.StorageFactory import StorageFactory
 
 from .context import getTestMongoServerAndPort
@@ -41,7 +45,7 @@ def buildMongoStorageConfig(dbname):
     )
 
 
-class MemoryStorageTest(TestCase):
+class _MemoryStorageFixture:
     def setUp(self):
         self._storage_config = StorageConfig(
             STORAGE_METHOD=StorageFactory.STORAGE_METHOD_MEMORY,
@@ -63,6 +67,18 @@ class MemoryStorageTest(TestCase):
     def tearDown(self):
         self.storage.clearStorage()
 
+    def _twoReports(self, family="family_1"):
+        with open(self.example_file_path) as fjson:
+            smda_json = json.load(fjson)
+        report_a = SmdaReport.fromDict(smda_json)
+        report_b = SmdaReport.fromDict(smda_json)
+        assert report_a is not None and report_b is not None
+        report_a.family = report_b.family = family
+        report_b.sha256 = 64 * "b"
+        return report_a, report_b
+
+
+class MemoryStorageTest(_MemoryStorageFixture, TestCase):
     def testBasicStorageUsage(self):
         self.storage.clearStorage()
         smda_report = SmdaReport.fromFile(self.example_file_path)
@@ -77,6 +93,104 @@ class MemoryStorageTest(TestCase):
         self.assertEqual(1, stats_without_pichash["num_samples"])
         self.assertEqual(10, stats_without_pichash["num_functions"])
         self.assertIsNone(stats_without_pichash["num_pichashes"])
+
+    def testDeletingSamplesDropsPicHashesOnlyWithTheirLastFunction(self):
+        report_a, report_b = self._twoReports()
+        # one function of the second sample differs, so the first holds a PicHash the second does not
+        next(iter(report_b.xcfg.values())).pic_hash = 12345
+        sample_a = self.storage.addSmdaReport(report_a)
+        sample_b = self.storage.addSmdaReport(report_b)
+        assert sample_a is not None and sample_b is not None
+        hashes_a = {entry.pichash for entry in self.storage.getFunctionsBySampleId(sample_a.sample_id) or []}
+        hashes_b = {entry.pichash for entry in self.storage.getFunctionsBySampleId(sample_b.sample_id) or []}
+        self.assertEqual(1, len(hashes_a - hashes_b))
+        self.assertIn(12345, hashes_b - hashes_a)
+        self.assertTrue(self.storage.deleteSample(sample_a.sample_id))
+        for pichash in hashes_b:
+            self.assertTrue(self.storage.isPicHash(pichash))
+            self.assertEqual(1, len(self.storage.getMatchesForPicHash(pichash)))
+        for pichash in hashes_a - hashes_b:
+            self.assertFalse(self.storage.isPicHash(pichash))
+        self.assertEqual(len(hashes_b), self.storage.getStats()["num_pichashes"])
+        self.assertTrue(self.storage.deleteSample(sample_b.sample_id))
+        self.assertFalse(self.storage.isPicHash(12345))
+        self.assertEqual(0, self.storage.getStats()["num_pichashes"])
+
+    def testDiscardingAnImportedSampleRemovesItsLastPicHashReferences(self):
+        report_a, report_b = self._twoReports()
+        sample_a = self.storage.addSmdaReport(report_a)
+        sample_b = self.storage.addSmdaReport(report_b)
+        assert sample_a is not None and sample_b is not None
+        self.storage.discardImportedSample(sample_a)
+        self.assertEqual(10, self.storage.getStats()["num_pichashes"])
+        self.storage.discardImportedSample(sample_b)
+        self.assertEqual(0, self.storage.getStats()["num_pichashes"])
+
+    def _storeASampleAndAnotherFamily(self):
+        report_a, _ = self._twoReports()
+        source = self.storage.addSmdaReport(report_a)
+        assert source is not None
+        return source, self.storage.addFamily("family_2")
+
+    def _importTwoSampleEntries(self, source, other_family_id):
+        """The stored sample imported twice under new sha256s, once in its own family and once in the
+        other, with its functions ready for importFunctionEntries - as addImportData has them at that
+        point. Returns the imported entries and the function entries."""
+        imported, function_entries = [], []
+        for sha256, family_id in (("c" * 64, source.family_id), ("d" * 64, other_family_id)):
+            sample_entry = deepcopy(self.storage.getSampleById(source.sample_id))
+            sample_entry.sha256, sample_entry.family_id = sha256, family_id
+            imported_entry = self.storage.importSampleEntry(sample_entry)
+            assert imported_entry is not None
+            imported.append(imported_entry)
+            for function_entry in deepcopy(self.storage.getFunctionsBySampleId(source.sample_id)):
+                function_entry.sample_id, function_entry.family_id = imported_entry.sample_id, family_id
+                function_entries.append(function_entry)
+        return imported, function_entries
+
+    def _failingForFamily(self, failing_family_id):
+        update_family_stats = self.storage._updateFamilyStats
+
+        def updateFamilyStats(family_id, num_samples_inc, num_functions_inc, num_library_samples_inc):
+            if family_id == failing_family_id and num_functions_inc > 0:
+                raise RuntimeError("connection lost")
+            update_family_stats(family_id, num_samples_inc, num_functions_inc, num_library_samples_inc)
+
+        return patch.object(self.storage, "_updateFamilyStats", side_effect=updateFamilyStats)
+
+    def _familyCounters(self):
+        counters = {}
+        for family_id in self.storage.getFamilyIds():
+            family_entry = self.storage.getFamily(family_id)
+            counters[family_id] = (family_entry.num_samples, family_entry.num_functions, family_entry.num_library_samples)
+        return counters
+
+    def _picHashCountDocuments(self):
+        # only MongoDB storage keeps a pichash count index
+        if not isinstance(self.storage, MongoDbStorage):
+            return None
+        collection = self.storage._getDb()[self.storage._PICHASH_COUNT_COLLECTION]
+        return sorted((document["_pichash"], document["df"]) for document in collection.find({}, {"_id": 0}))
+
+    def testAFailedFamilyCountLeavesEveryFamilyAsItWasAfterTheDiscard(self):
+        # an import of two samples in two families, whose second family's function counter fails
+        # after the first one's was raised: the import is rolled back sample by sample, and each
+        # discard takes off the functions it finds stored, so those must be exactly the ones counted
+        self.storage.clearStorage()
+        source, other_family_id = self._storeASampleAndAnotherFamily()
+        families_before, counts_before, stats_before = self._familyCounters(), self._picHashCountDocuments(), self.storage.getStats()
+        imported, function_entries = self._importTwoSampleEntries(source, other_family_id)
+
+        with self._failingForFamily(other_family_id):
+            with self.assertRaises(RuntimeError):
+                self.storage.importFunctionEntries(function_entries)
+        for imported_entry in imported:
+            self.storage.discardImportedSample(imported_entry)
+
+        self.assertEqual(families_before, self._familyCounters())
+        self.assertEqual(counts_before, self._picHashCountDocuments())
+        stats_after = self.storage.getStats()
+        self.assertEqual((stats_before["num_samples"], stats_before["num_functions"]), (stats_after["num_samples"], stats_after["num_functions"]))
 
     def testModifyFunction(self):
         # fkie-cad/mcritweb#72: a function's name can be set; the name is recorded as a label
@@ -290,6 +404,41 @@ class MemoryStorageTest(TestCase):
         self.storage.clearStorage()
         self.assertIsNone(self.storage.getSmdaExtras(entry_c.sample_id))
 
+    def testSha256VerifiedIsRecordedPerSample(self):
+        # #270: only a sample MCRIT disassembled from the bytes itself is verified; a submitted
+        # report is not, and a query sample is left unknown
+        self.storage.clearStorage()
+        report_a, report_b = self._twoReports()
+        from_report = self.storage.addSmdaReport(report_a)
+        from_binary = self.storage.addSmdaReport(report_b, sha256_verified=True)
+        assert from_report is not None and from_binary is not None
+        self.assertIs(False, from_report.sha256_verified)
+        self.assertIs(True, from_binary.sha256_verified)
+        for sample_entry, expected in ((from_report, False), (from_binary, True)):
+            stored = self.storage.getSampleById(sample_entry.sample_id)
+            by_sha256 = self.storage.getSampleBySha256(sample_entry.sha256)
+            assert stored is not None and by_sha256 is not None
+            self.assertIs(expected, stored.sha256_verified)
+            self.assertIs(expected, by_sha256.sha256_verified)
+            self.assertIs(expected, stored.toDict()["sha256_verified"])
+        self.assertEqual({False, True}, {sample_entry.sha256_verified for sample_entry in self.storage.getSamples(0, 0)})
+        query_report, _ = self._twoReports()
+        query_report.sha256 = 64 * "c"
+        query_entry = self.storage.addSmdaReport(query_report, isQuery=True, sha256_verified=True)
+        assert query_entry is not None
+        self.assertIsNone(query_entry.sha256_verified)
+
+    def testAnImportedSampleIsUnverifiedWhateverTheExportSays(self):
+        self.storage.clearStorage()
+        report_a, _ = self._twoReports()
+        exported = SampleEntry.fromDict(SampleEntry(report_a, sample_id=3, family_id=0, sha256_verified=True).toDict())
+        imported = self.storage.importSampleEntry(exported)
+        assert imported is not None
+        self.assertIs(False, imported.sha256_verified)
+        stored = self.storage.getSampleBySha256(report_a.sha256)
+        assert stored is not None
+        self.assertIs(False, stored.sha256_verified)
+
     def _twoReports(self, family="family_1"):
         with open(self.example_file_path) as fjson:
             smda_json = json.load(fjson)
@@ -336,7 +485,8 @@ class MemoryStorageTest(TestCase):
         self.assertIsNone(self.storage.getFamily(family_2))
         self.assertEqual({"num_samples": 1, "num_functions": 10, "num_library_samples": 0}, self._storedFamilyCounts(family_1))
         self.assertEqual(
-            {"num_families": 0, "num_families_corrected": 0, "num_families_created": 0, "corrections": {}} | {"num_families": len(self.storage.getFamilyIds())},
+            {"num_families": 0, "num_families_corrected": 0, "num_families_created": 0, "num_families_merged": 0, "corrections": {}}
+            | {"num_families": len(self.storage.getFamilyIds())},
             self.storage.recomputeFamilyStats(),
         )
 
@@ -425,9 +575,34 @@ class MemoryStorageTest(TestCase):
         self.assertEqual(10, stats["num_functions"])
 
     def _nameFamilyInStorage(self, family_id, family_name):
-        # bypasses modifyFamily, the way recomputeFamilyStats re-creates a missing family document
-        # under the name its samples carry, whatever other family has it
+        # bypasses modifyFamily: a name held by two families, as a MongoDB database from before family
+        # names were unique (#299) can hold one. recomputeFamilyStats no longer makes one, it files the
+        # samples of a missing family under the family of their name
         self.storage._families[family_id].family_name = family_name
+
+    def _removeFamilyEntry(self, family_id):
+        del self.storage._families[family_id]
+
+    def testRecomputeFilesTheSamplesOfAMissingFamilyUnderTheFamilyOfItsName(self):
+        # a name is one family (#299): the family's entry is gone, and its name another family's by now
+        self.storage.clearStorage()
+        report_a, _ = self._twoReports()
+        sample_a = self.storage.addSmdaReport(report_a)
+        assert sample_a is not None
+        missing_family_id = sample_a.family_id
+        self._removeFamilyEntry(missing_family_id)
+        family_id = self.storage.addFamily("family_1")
+        self.assertNotEqual(missing_family_id, family_id)
+        report = self.storage.recomputeFamilyStats()
+        self.assertEqual((0, 1), (report["num_families_created"], report["num_families_merged"]))
+        self.assertIsNone(self.storage.getFamily(missing_family_id))
+        self.assertEqual(family_id, self.storage.getSampleById(sample_a.sample_id).family_id)
+        function_entries = self.storage.getFunctionsBySampleId(sample_a.sample_id) or []
+        self.assertEqual({family_id}, {function_entry.family_id for function_entry in function_entries})
+        function_entry = function_entries[0]
+        self.assertIn((family_id, sample_a.sample_id, function_entry.function_id), self.storage.getMatchesForPicHash(function_entry.pichash))
+        self.assertEqual({"num_samples": 1, "num_functions": 10, "num_library_samples": 0}, self._storedFamilyCounts(family_id))
+        self.assertEqual(self._actualFamilyCounts(family_id), self._storedFamilyCounts(family_id))
 
     def _driftFamilyCounters(self, family_id, num_samples, num_functions):
         family = self.storage._families[family_id]
@@ -444,7 +619,10 @@ class MemoryStorageTest(TestCase):
         assert sample_entry is not None
         sample_id = sample_entry.sample_id
         minhashes = [MinHash(function_id=function_id, minhash_signature=[0x30 + function_id + index for index in range(10)], minhash_bits=8) for function_id in [0, 2, 3, 5, 7, 8]]
+        for minhash in minhashes:
+            minhash.shingler_composition = {"EscapedBlockShingler": 1}
         self.storage.addMinHashes(minhashes)
+        self.assertEqual(6, sum(1 for f in self.storage.getFunctionsBySampleId(sample_id) if f.minhash_shingle_composition == {"EscapedBlockShingler": 1}))
         # nothing recorded yet: stale; recorded below the threshold: stale; at or above: current
         self.assertEqual([sample_id], self.storage.getSamplesWithStaleMinHashes("4.4.5"))
         self.assertEqual(1, self.storage.countSamplesWithStaleMinHashes("4.4.5"))
@@ -458,6 +636,7 @@ class MemoryStorageTest(TestCase):
         # dropping the sample's minhashes empties its functions and the band index, and forgets the version
         self.assertEqual(6, self.storage.deleteMinHashesForSample(sample_id))
         self.assertTrue(all(not f.minhash for f in self.storage.getFunctionsBySampleId(sample_id)))
+        self.assertTrue(all(not f.minhash_shingle_composition for f in self.storage.getFunctionsBySampleId(sample_id)))
         self.assertEqual(0, self._numBandEntries())
         self.assertEqual([sample_id], self.storage.getSamplesWithStaleMinHashes("4.4.5"))
         self.assertEqual(0, self.storage.deleteMinHashesForSample(sample_id))
@@ -469,18 +648,17 @@ class MemoryStorageTest(TestCase):
     def _numStoredBinaries(self):
         return len(self.storage._sample_binaries)
 
-    def _addTwoSamples(self):
+    def _addSample(self, sha256):
         with open(self.example_file_path) as fjson:
-            smda_json = json.load(fjson)
-        sample_ids = []
-        for sha256 in (64 * "a", 64 * "b"):
-            report = SmdaReport.fromDict(smda_json)
-            assert report is not None
-            report.sha256 = sha256
-            sample_entry = self.storage.addSmdaReport(report)
-            assert sample_entry is not None
-            sample_ids.append(sample_entry.sample_id)
-        return sample_ids
+            report = SmdaReport.fromDict(json.load(fjson))
+        assert report is not None
+        report.sha256 = sha256
+        sample_entry = self.storage.addSmdaReport(report)
+        assert sample_entry is not None
+        return sample_entry.sample_id
+
+    def _addTwoSamples(self):
+        return [self._addSample(sha256) for sha256 in (64 * "a", 64 * "b")]
 
     def testTheSameBytesAreStoredOnceForEverySampleTheyBelongTo(self):
         """#95: binaries are keyed by content, listing their samples, and a binary goes only with
@@ -562,9 +740,76 @@ class MemoryStorageTest(TestCase):
         self.storage.deleteSample(sample_entry.sample_id)
         self.assertIsNone(self.storage.getSampleBinary(sample_entry.sample_id))
 
+    def _deleteSampleButNotItsBinary(self, sample_id):
+        """A deletion that dies between the sample and its binary, as a crash or a lost connection leaves it."""
+        with patch.object(self.storage, "deleteSampleBinary", side_effect=RuntimeError("died")):
+            with self.assertRaises(RuntimeError):
+                self.storage.deleteSample(sample_id)
+        self.assertFalse(self.storage.isSampleId(sample_id))
+
+    def testBinariesOfSamplesThatAreGoneAreCountedThenDeleted(self):
+        """#80: a deletion interrupted between a sample and its binary left the binary for good, and
+        on a binary shared with another sample, the id left on it kept it past that one's deletion."""
+        self.storage.clearStorage()
+        sample_a, sample_b = self._addTwoSamples()
+        payload = b"MZ" + bytes(range(256)) * 2000
+        self.storage.storeSampleBinary(sample_a, payload)
+        self.storage.storeSampleBinary(sample_b, payload)
+        self._deleteSampleButNotItsBinary(sample_a)
+        stale_id = {"binaries": 0, "stale_sample_ids": 1, "chunk_files": 0}
+        self.assertEqual({"dry_run": True, **stale_id}, self.storage.deleteOrphanedSampleBinaries(dry_run=True))
+        self.assertEqual({"dry_run": False, **stale_id}, self.storage.deleteOrphanedSampleBinaries())
+        self.assertEqual(payload, self.storage.getSampleBinary(sample_b))
+        # with the gone sample taken off, the binary goes with the last one that exists
+        self.storage.deleteSample(sample_b)
+        self.assertEqual(0, self._numStoredBinaries())
+        sample_c, _ = self._addTwoSamples()
+        self.storage.storeSampleBinary(sample_c, payload)
+        self._deleteSampleButNotItsBinary(sample_c)
+        orphan = {"binaries": 1, "stale_sample_ids": 0, "chunk_files": 0}
+        self.assertEqual({"dry_run": True, **orphan}, self.storage.deleteOrphanedSampleBinaries(dry_run=True))
+        self.assertEqual(1, self._numStoredBinaries())
+        self.assertEqual({"dry_run": False, **orphan}, self.storage.deleteOrphanedSampleBinaries())
+        self.assertEqual(0, self._numStoredBinaries())
+        self.assertEqual({"dry_run": False, "binaries": 0, "stale_sample_ids": 0, "chunk_files": 0}, self.storage.deleteOrphanedSampleBinaries())
+
+    def _storeBinaryForIds(self, payload, sample_ids):
+        """A binary carrying whatever ids, as an edit outside MCRIT can leave them."""
+        self.storage._sample_binaries[hashlib.sha256(payload).hexdigest()] = (payload, set(sample_ids))
+
+    def testAnIdOfAnotherNumericTypeIsLookedUpAndAnyOtherIdKept(self):
+        """#80: 5.0 names sample 5 as 5 does, and a number naming no sample is gone whatever its type;
+        an id that is not a number cannot be looked up, and keeps its binary as a missing list does."""
+        self.storage.clearStorage()
+        sample_a, sample_b = self._addTwoSamples()
+        self._storeBinaryForIds(b"MZ double", [float(sample_a)])
+        self._storeBinaryForIds(b"MZ mixed", [sample_b, 4242.0])
+        self._storeBinaryForIds(b"MZ no numbers", ["4242", None, True])
+        self.assertEqual({"dry_run": False, "binaries": 0, "stale_sample_ids": 1, "chunk_files": 0}, self.storage.deleteOrphanedSampleBinaries())
+        self.assertEqual(3, self._numStoredBinaries())
+        self.assertEqual(b"MZ double", self.storage.getSampleBinary(sample_a))
+        self.assertEqual(b"MZ mixed", self.storage.getSampleBinary(sample_b))
+        self.assertEqual({"dry_run": False, "binaries": 0, "stale_sample_ids": 0, "chunk_files": 0}, self.storage.deleteOrphanedSampleBinaries())
+
+    def testANegativeIdIsLookedUpAmongTheQuerySamples(self):
+        """#80: a negative id names a query sample, as in isSampleId: its binary stays while the
+        query sample exists, and goes once no query sample has the id."""
+        self.storage.clearStorage()
+        with open(self.example_file_path) as fjson:
+            report = SmdaReport.fromDict(json.load(fjson))
+        assert report is not None
+        query_entry = self.storage.addSmdaReport(report, isQuery=True)
+        assert query_entry is not None
+        self.assertLess(query_entry.sample_id, 0)
+        self.assertTrue(self.storage.storeSampleBinary(query_entry.sample_id, b"MZ query"))
+        self._storeBinaryForIds(b"MZ gone query", [-4242])
+        self.assertEqual({"dry_run": False, "binaries": 1, "stale_sample_ids": 0, "chunk_files": 0}, self.storage.deleteOrphanedSampleBinaries())
+        self.assertEqual(b"MZ query", self.storage.getSampleBinary(query_entry.sample_id))
+        self.assertEqual(1, self._numStoredBinaries())
+
     def testSampleHandling(self):
         self.storage.clearStorage()
-        # TODO: different samples required, because addSmdaReport wont accept identical hashes
+        # addSmdaReport rejects duplicate SHA256 values, so each fixture report gets a distinct hash.
         with open(self.example_file_path) as fjson:
             smda_json = json.load(fjson)
         smda_report_a = SmdaReport.fromDict(smda_json)
@@ -670,16 +915,28 @@ class MemoryStorageTest(TestCase):
         self.assertEqual(sample_entry.sample_id, self.storage.getSampleBySha256(smda_report.sha256).sample_id)
         self.assertEqual(None, self.storage.getSampleBySha256(64 * "0"))
 
+    def testGetPresentSha256s(self):
+        self.storage.clearStorage()
+        self.assertEqual(set(), self.storage.getPresentSha256s([]))
+        smda_report = SmdaReport.fromFile(self.example_file_path)
+        self.storage.addSmdaReport(smda_report)
+        absent = [f"{index:064x}" for index in range(25)]
+        self.assertEqual({smda_report.sha256}, self.storage.getPresentSha256s(absent + [smda_report.sha256, smda_report.sha256, 7]))
+        # only what can be a sha256 is looked up: keys this long took one $in query beyond 16 MB
+        self.assertEqual(set(), self.storage.getPresentSha256s(["x" * (9 * 1024 * 1024), "y" * (9 * 1024 * 1024), "zz" * 32]))
+        if isinstance(self.storage, MongoDbStorage):
+            # one query per chunk: 26 values in chunks of 10 take three
+            with patch.object(MongoDbStorage, "_PRESENT_SHA256S_CHUNK", 10), patch.object(Collection, "find", autospec=True, side_effect=Collection.find) as find:
+                self.assertEqual({smda_report.sha256}, self.storage.getPresentSha256s(absent + [smda_report.sha256]))
+            self.assertEqual(3, len([call for call in find.call_args_list if call.args[0].name == "samples"]))
+
     def testFunctionHandling(self):
         self.storage.clearStorage()
-        # TODO use SmdaReport.fromFile
-        with open(self.example_file_path) as fjson:
-            smda_json = json.load(fjson)
-        smda_report_a = SmdaReport.fromDict(smda_json)
+        smda_report_a = SmdaReport.fromFile(self.example_file_path)
         assert smda_report_a is not None
         smda_report_a.sha256 = 64 * "a"
         smda_report_a.family = "family_1"
-        smda_report_b = SmdaReport.fromDict(smda_json)
+        smda_report_b = SmdaReport.fromFile(self.example_file_path)
         assert smda_report_b is not None
         smda_report_b.family = "family_1"
         smda_report_b.sha256 = 64 * "b"
@@ -757,7 +1014,6 @@ class MemoryStorageTest(TestCase):
         self.assertEqual(pichashes, self.storage.getPicHashMatchesByFunctionIds([1, 1, 1000]))
 
         # minhash tests
-        # TODO check if MinHash initialization works
         minhash_a = MinHash(function_id=1, minhash_signature=[0x30, 0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39], minhash_bits=8)
         minhash_b = MinHash(function_id=3, minhash_signature=[0x30, 0x31, 0x30, 0x33, 0x30, 0x30, 0x30, 0x37, 0x38, 0x39], minhash_bits=8)
         function_entry = self.storage.getFunctionById(1)
@@ -788,6 +1044,33 @@ class MemoryStorageTest(TestCase):
         minhash_c = MinHash(function_id=1000, minhash_signature=[0x30, 0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39], minhash_bits=8)
         candidates_after = self.storage.getCandidatesForMinHashes({1000: minhash_c})
         self.assertEqual(candidates, candidates_after)
+
+    def testRebuildMinhashBandIndexLeavesOutMinHashesOfAnotherLength(self):
+        """The rebuild empties every band first, so a stored minhash it cannot band - imports stored
+        them at any length - must not end it there, leaving the index empty on every run."""
+        self.storage.clearStorage()
+        smda_report = SmdaReport.fromFile(self.example_file_path)
+        assert smda_report is not None
+        self.storage.addSmdaReport(smda_report)
+        minhashes = [MinHash(function_id=function_id, minhash_signature=[0x30 + function_id + index for index in range(10)], minhash_bits=8) for function_id in [0, 2, 3, 5]]
+        self.storage.addMinHashes(minhashes)
+        # stored as an import does, without banding: one too short for the projection, one too long
+        odd_entries = []
+        for minhash_bytes in (bytes(3), bytes(range(11))):
+            function_entry = self.storage.getFunctionById(1)
+            assert function_entry is not None
+            function_entry.minhash = minhash_bytes
+            odd_entries.append(function_entry)
+        odd_entries = self.storage.importFunctionEntries(odd_entries)
+        assert odd_entries is not None
+
+        self.storage.rebuildMinhashBandIndex()
+
+        for minhash in minhashes:
+            self.assertIn(minhash.function_id, self.storage.getCandidatesForMinHash(minhash))
+        # the long one shares its first ten entries with this signature, and is not a candidate of it
+        candidates = self.storage.getCandidatesForMinHash(MinHash(function_id=1000, minhash_signature=list(range(10)), minhash_bits=8))
+        self.assertNotIn(odd_entries[1].function_id, candidates)
 
     def testMatchingCache(self):
         cache = self.storage.createMatchingCache([])
@@ -1022,6 +1305,92 @@ class MemoryStorageTest(TestCase):
         self.assertIsNone(self.storage.getSmdaExtras(query_entry.sample_id))
         self.assertTrue(all(sample_id >= 0 for sample_id in self.storage._smda_extras))
 
+    def testSubstringSearchOnNonStringFieldsAgreesWithMongoDb(self):
+        self.storage.clearStorage()
+        with open(self.example_file_path) as fjson:
+            report = SmdaReport.fromDict(json.load(fjson))
+        assert report is not None
+        self.storage.addSmdaReport(report)
+
+        def search(term):
+            cursor = FullSearchCursor(None, [("function_id", True)])
+            return sorted(self.storage.findFunctionByString(SearchQueryParser().parse(term), cursor=cursor, max_num_results=1000))
+
+        all_ids = search("function_id:>=0")
+        self.assertTrue(all_ids)
+        # a number is not text: "?" never finds it, "!?" always does
+        self.assertEqual([], search("sample_id:?0"))
+        self.assertEqual(all_ids, search("sample_id:!?0"))
+        self.assertEqual(all_ids, search("offset:!?zz"))
+        # a pichash is searched as the hex digits it is stored as
+        function_entry = self.storage.getFunctionById(all_ids[0])
+        assert function_entry is not None
+        digits = hex(function_entry.pichash)[2:10]
+        with_digits = search(f"pichash:?{digits}")
+        self.assertIn(function_entry.function_id, with_digits)
+        self.assertEqual(sorted(set(all_ids) - set(with_digits)), search(f"pichash:!?{digits}"))
+        self.assertEqual([], search("pichash:?zz"))
+        self.assertEqual(all_ids, search("pichash:!?zz"))
+        # a timestamp is searched as the text it is stored as
+        sample_entry = self.storage.getSampleById(function_entry.sample_id)
+        assert sample_entry is not None and sample_entry.timestamp is not None
+        sample_cursor = FullSearchCursor(None, [("sample_id", True)])
+        stamp = sample_entry.timestamp.strftime(TIMESTAMP_FORMAT)[:13]
+        self.assertEqual([sample_entry.sample_id], list(self.storage.findSampleByString(SearchQueryParser().parse(f"timestamp:?{stamp}"), cursor=sample_cursor)))
+        self.assertEqual([], list(self.storage.findSampleByString(SearchQueryParser().parse(f"timestamp:!?{stamp}"), cursor=sample_cursor)))
+        # a list matches when one of its elements does
+        self.storage.modifyFamily(sample_entry.family_id, {"actors": ["apt-zz", "other"]})
+        family_cursor = FullSearchCursor(None, [("family_id", True)])
+        self.assertEqual([sample_entry.family_id], list(self.storage.findFamilyByString(SearchQueryParser().parse("actors:?apt-z"), cursor=family_cursor)))
+        self.assertNotIn(sample_entry.family_id, self.storage.findFamilyByString(SearchQueryParser().parse("actors:!?apt-z"), cursor=family_cursor))
+
+
+class MemoryStorageInternalsTest(_MemoryStorageFixture, TestCase):
+    """Implementation-specific checks that MongoDbStorageTest must not inherit."""
+
+    def testDeletingSamplesLeavesNoEmptyPicHashBuckets(self):
+        report_a, report_b = self._twoReports()
+        # zero means no PicHash and must never become a bucket, even after deletion
+        next(iter(report_b.xcfg.values())).pic_hash = 0
+        sample_a = self.storage.addSmdaReport(report_a)
+        sample_b = self.storage.addSmdaReport(report_b)
+        assert sample_a is not None and sample_b is not None
+        self.assertNotIn(0, self.storage._pichashes)
+        self.assertTrue(self.storage.deleteSample(sample_a.sample_id))
+        self.assertTrue(all(self.storage._pichashes.values()))
+        self.assertNotIn(0, self.storage._pichashes)
+        self.assertTrue(self.storage.deleteSample(sample_b.sample_id))
+        self.assertEqual({}, self.storage._pichashes)
+        self.assertFalse(self.storage.isPicHash(0))
+
+    def testRebuildMinhashBandIndexDecodesOneBatchAtATime(self):
+        report = SmdaReport.fromFile(self.example_file_path)
+        assert report is not None
+        self.storage.addSmdaReport(report)
+        minhashes = [MinHash(function_id=function_id, minhash_signature=[0x30 + function_id + index for index in range(10)], minhash_bits=8) for function_id in [0, 2, 3, 5, 7]]
+        self.storage.addMinHashes(minhashes)
+        self.storage._minhash_config.MINHASH_BAND_REBUILD_WORK_PACKAGE_SIZE = 2
+        events = []
+        original_decode = FunctionEntry.getMinHash
+        original_insert = self.storage._addMinHashToBands
+
+        def decode(entry, bits):
+            events.append("decode")
+            return original_decode(entry, bits)
+
+        def insert(minhash):
+            events.append("insert")
+            return original_insert(minhash)
+
+        with patch.object(FunctionEntry, "getMinHash", decode), patch.object(self.storage, "_addMinHashToBands", insert):
+            self.assertEqual(5, self.storage.rebuildMinhashBandIndex())
+        # The first insert must happen before a third signature is decoded.
+        self.assertEqual(["decode", "decode", "insert"], events[:3])
+        self.assertEqual(5, events.count("decode"))
+        self.assertEqual(5, events.count("insert"))
+        for minhash in minhashes:
+            self.assertIn(minhash.function_id, self.storage.getCandidatesForMinHash(minhash))
+
 
 @pytest.mark.mongo
 class MongoDbStorageTest(MemoryStorageTest):
@@ -1040,6 +1409,77 @@ class MongoDbStorageTest(MemoryStorageTest):
         THIS_FILE_PATH = str(os.path.abspath(__file__))
         PROJECT_ROOT = str(os.path.abspath(os.sep.join([THIS_FILE_PATH, "..", ".."])))
         self.example_file_path = os.sep.join([PROJECT_ROOT, "tests", "example_report.smda"])
+
+    def testAFailedFamilyCountWhoseFunctionsCannotBeRemovedKeepsTheCountedFamiliesRaised(self):
+        # the second family's counter fails, and so does removing the functions: they stay stored, so
+        # the first family stays raised for the discard to take its functions off once - taken back
+        # here as well, the discard took them off a second time. The second family never counted
+        # its functions, which the discard cannot tell, so only the first is checked. The pichash
+        # counts were taken back from functions that stay stored, which only a rebuild sets right
+        self.storage.clearStorage()
+        source, other_family_id = self._storeASampleAndAnotherFamily()
+        family_before = self._familyCounters()[source.family_id]
+        imported, function_entries = self._importTwoSampleEntries(source, other_family_id)
+
+        with self._failingForFamily(other_family_id), patch.object(self.storage, "_discardFunctions", side_effect=RuntimeError("connection lost")):
+            with self.assertRaisesRegex(RuntimeError, "connection lost"):
+                self.storage.importFunctionEntries(function_entries)
+        self.assertFalse(self.storage.isPicHashCountIndexComplete())
+        for imported_entry in imported:
+            self.storage.discardImportedSample(imported_entry)
+
+        self.assertEqual(family_before, self._familyCounters()[source.family_id])
+        self.assertEqual([source.sample_id], self.storage.getSampleIds())
+        self.storage.rebuildPicHashCountIndex()
+        self.assertEqual(10, len(self._picHashCountDocuments()))
+
+    def testAFailedPicHashCountLeavesEveryFamilyAsItWasAfterTheDiscard(self):
+        # the counting fails after the insert, before any family counter is raised: functions left
+        # stored would be taken off their families by the discard, which never counted them. Memory
+        # storage has no such step, it counts each family before storing the function
+        self.storage.clearStorage()
+        source, other_family_id = self._storeASampleAndAnotherFamily()
+        families_before = self._familyCounters()
+        imported, function_entries = self._importTwoSampleEntries(source, other_family_id)
+
+        with patch.object(self.storage, "_addToPicHashCounts", side_effect=RuntimeError("counting failed")):
+            with self.assertRaisesRegex(RuntimeError, "counting failed"):
+                self.storage.importFunctionEntries(function_entries)
+        self.assertFalse(self.storage.isPicHashCountIndexComplete())
+        for imported_entry in imported:
+            self.assertEqual([], self.storage.getFunctionIdsBySampleId(imported_entry.sample_id))
+            self.storage.discardImportedSample(imported_entry)
+
+        self.assertEqual(families_before, self._familyCounters())
+        self.assertEqual([source.sample_id], self.storage.getSampleIds())
+        self.storage.rebuildPicHashCountIndex()
+        self.assertEqual(10, len(self._picHashCountDocuments()))
+
+    def testAFailedPicHashCountWhoseFunctionsCannotBeRemovedRaisesTheCountError(self):
+        # removing the functions fails as well: logged, and the error that failed the import is the
+        # one raised
+        self.storage.clearStorage()
+        source, other_family_id = self._storeASampleAndAnotherFamily()
+        _, function_entries = self._importTwoSampleEntries(source, other_family_id)
+
+        with (
+            patch.object(self.storage, "_addToPicHashCounts", side_effect=RuntimeError("counting failed")),
+            patch.object(self.storage, "_discardFunctions", side_effect=RuntimeError("removing failed")),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "counting failed"):
+                self.storage.importFunctionEntries(function_entries)
+        self.assertFalse(self.storage.isPicHashCountIndexComplete())
+
+    def testASampleStoredBeforeSha256VerifiedReadsAsUnknown(self):
+        self.storage.clearStorage()
+        report_a, _ = self._twoReports()
+        sample_entry = self.storage.addSmdaReport(report_a)
+        assert sample_entry is not None
+        self.storage._getDb().samples.update_one({"sample_id": sample_entry.sample_id}, {"$unset": {"sha256_verified": ""}})
+        stored = self.storage.getSampleById(sample_entry.sample_id)
+        assert stored is not None
+        self.assertIsNone(stored.sha256_verified)
+        self.assertIsNone(stored.toDict()["sha256_verified"])
 
     def testAStrayExtrasChunkDoesNotBlockStoringTheExtras(self):
         # a chunk an interrupted store left behind under the same id must not cause a duplicate key
@@ -1242,7 +1682,15 @@ class MongoDbStorageTest(MemoryStorageTest):
         self.storage._getDb().families.update_one({"family_id": family_id}, {"$set": {"num_samples": num_samples, "num_functions": num_functions}})
 
     def _nameFamilyInStorage(self, family_id, family_name):
-        self.storage._getDb().families.update_one({"family_id": family_id}, {"$set": {"family_name": family_name}})
+        # a name held twice, as a database from before family names were unique (#299) can hold one:
+        # it cannot get the unique index
+        families = self.storage._getDb().families
+        families.drop_index("family_name_1")
+        families.create_index("family_name")
+        families.update_one({"family_id": family_id}, {"$set": {"family_name": family_name}})
+
+    def _removeFamilyEntry(self, family_id):
+        self.storage._getDb().families.delete_one({"family_id": family_id})
 
     def testRecomputeCreatesTheFamilyDocumentSamplesReferenceWithoutOne(self):
         # the family_id 1908 case of #151: samples carry an id that no family document describes
@@ -1292,7 +1740,8 @@ class MongoDbStorageTest(MemoryStorageTest):
         assert family is not None
         self.assertEqual("family_1", family.family_name)
         self.assertEqual(1, family.num_samples)
-        self.assertEqual(10, family.num_functions)
+        # its functions count once they are imported, not by what its statistics state
+        self.assertEqual(0, family.num_functions)
 
     def testAStatsUpdateAgainstAMissingFamilyIsLogged(self):
         self.storage.clearStorage()
@@ -1382,6 +1831,190 @@ class MongoDbStorageTest(MemoryStorageTest):
         with patch.object(self.storage, "isSampleId", side_effect=[True, False, False]):
             self.assertFalse(self.storage.storeSampleBinary(sample_a, b"MZ late"))
         self.assertEqual(0, self._numStoredBinaries())
+
+    def testTheLeftoversOfAnInterruptedReleaseOrPutAreDeleted(self):
+        """#80: a release that died after taking its sample off, or after retiring the file, and a
+        put() that died before writing the file document; chunks young enough to be a put() still
+        running stay, and so does a file storeSampleBinary did not write."""
+        self.storage.clearStorage()
+        db = self.storage._getDb()
+        sample_a, _ = self._addTwoSamples()
+        self.storage.storeSampleBinary(sample_a, b"MZ kept")
+        bucket = self.storage._getBinaries()
+        bucket.put(b"MZ emptied", metadata={"sha256": hashlib.sha256(b"MZ emptied").hexdigest(), "sample_ids": [], "size": 10})
+        bucket.put(b"MZ retired", metadata={"sha256": None, "sample_ids": [], "size": 10})
+        foreign = bucket.put(b"MZ foreign", metadata={"source": "elsewhere"})
+        old_chunks, fresh_chunks = ObjectId.from_datetime(datetime.now(UTC) - timedelta(days=2)), ObjectId()
+        db["sample_binaries.chunks"].insert_many(
+            [{"files_id": old_chunks, "n": 0, "data": b"x"}, {"files_id": old_chunks, "n": 1, "data": b"x"}, {"files_id": fresh_chunks, "n": 0, "data": b"x"}]
+        )
+        leftovers = {"binaries": 2, "stale_sample_ids": 0, "chunk_files": 1}
+        self.assertEqual({"dry_run": True, **leftovers}, self.storage.deleteOrphanedSampleBinaries(dry_run=True))
+        self.assertEqual((4, 7), (db["sample_binaries.files"].count_documents({}), db["sample_binaries.chunks"].count_documents({})))
+        self.assertEqual({"dry_run": False, **leftovers}, self.storage.deleteOrphanedSampleBinaries())
+        self.assertEqual(b"MZ kept", self.storage.getSampleBinary(sample_a))
+        self.assertIsNotNone(db["sample_binaries.files"].find_one({"_id": foreign}))
+        self.assertEqual(2, db["sample_binaries.files"].count_documents({}))
+        self.assertEqual(0, db["sample_binaries.chunks"].count_documents({"files_id": old_chunks}))
+        self.assertEqual(1, db["sample_binaries.chunks"].count_documents({"files_id": fresh_chunks}))
+
+    def testASampleSubmittedDuringTheSweepKeepsItsBinary(self):
+        """The samples a file names are looked up after the files are read, never taken from before:
+        a sample is written before its binary, so one named by a file read is found."""
+        self.storage.clearStorage()
+        with open(self.example_file_path) as fjson:
+            report = SmdaReport.fromDict(json.load(fjson))
+        assert report is not None
+        payload = b"MZ" + bytes(range(256)) * 2000
+        real_files = self.storage._getBinaryFiles()
+        storage = self.storage
+        submitted = []
+
+        class ScanAfterSubmission:
+            def __getattr__(inner, name):
+                return getattr(real_files, name)
+
+            def find(inner, *args, **kwargs):
+                if not submitted:
+                    # what Worker.addBinarySample does for a new sample: the sample first, then its binary
+                    sample_entry = storage.addSmdaReport(report)
+                    assert sample_entry is not None
+                    submitted.append(sample_entry.sample_id)
+                    storage.storeSampleBinary(sample_entry.sample_id, payload)
+                return real_files.find(*args, **kwargs)
+
+        with patch.object(self.storage, "_getBinaryFiles", return_value=ScanAfterSubmission()):
+            self.assertEqual(0, self.storage.deleteOrphanedSampleBinaries()["binaries"])
+        self.assertEqual(payload, self.storage.getSampleBinary(submitted[0]))
+
+    def testASubmissionOfTheSameBytesDuringTheSweepKeepsTheBinary(self):
+        """Between reading a binary whose samples are gone and deleting it, a submission of the same
+        bytes can link its sample to it: the binary is retired only while no sample is on it, and
+        one retired already is no longer linked to, so the submission stores a fresh copy."""
+        payload = b"MZ" + bytes(range(256)) * 2000
+        for race in ("before the retirement", "between retirement and deletion"):
+            with self.subTest(race=race):
+                self.storage.clearStorage()
+                sample_a, sample_b = self._addTwoSamples()
+                self.storage.storeSampleBinary(sample_a, payload)
+                self._deleteSampleButNotItsBinary(sample_a)
+                retire, real_bucket = self.storage._retireAndDeleteOrphanedBinary, self.storage._getBinaries()
+                storage = self.storage
+
+                def submit_then_retire(file_id, stale_sample_ids):
+                    storage.storeSampleBinary(sample_b, payload)
+                    return retire(file_id, stale_sample_ids)
+
+                class BucketWithASubmissionBeforeDelete:
+                    def __getattr__(inner, name):
+                        return getattr(real_bucket, name)
+
+                    def delete(inner, file_id):
+                        with patch.object(storage, "_getBinaries", return_value=real_bucket):
+                            storage.storeSampleBinary(sample_b, payload)
+                        real_bucket.delete(file_id)
+
+                if race == "before the retirement":
+                    racing = patch.object(self.storage, "_retireAndDeleteOrphanedBinary", side_effect=submit_then_retire)
+                    expected = {"binaries": 0, "stale_sample_ids": 1}
+                else:
+                    racing = patch.object(self.storage, "_getBinaries", return_value=BucketWithASubmissionBeforeDelete())
+                    expected = {"binaries": 1, "stale_sample_ids": 0}
+                with racing:
+                    report = self.storage.deleteOrphanedSampleBinaries()
+                self.assertEqual(expected, {key: report[key] for key in expected})
+                self.assertEqual(payload, self.storage.getSampleBinary(sample_b))
+                self.assertEqual([sample_b], self.storage._getBinaryFiles().find_one({})["metadata"]["sample_ids"])
+                self.assertEqual(1, self._numStoredBinaries())
+
+    def testChunksWhoseBinaryAppearsMeanwhileAreKept(self):
+        # an old ObjectId, so that only the check right before deleting can keep these chunks
+        self.storage.clearStorage()
+        db = self.storage._getDb()
+        sample_a, _ = self._addTwoSamples()
+        self.storage.storeSampleBinary(sample_a, b"MZ")
+        files_id = ObjectId.from_datetime(datetime.now(UTC) - timedelta(days=2))
+        db["sample_binaries.chunks"].insert_one({"files_id": files_id, "n": 0, "data": b"x"})
+        batch = self.storage._deleteOrphanedBinaryBatch
+
+        def document_arrives(*args):
+            db["sample_binaries.files"].insert_one({"_id": files_id, "length": 1, "chunkSize": 261120, "metadata": {"source": "elsewhere"}})
+            return batch(*args)
+
+        with patch.object(self.storage, "_deleteOrphanedBinaryBatch", side_effect=document_arrives):
+            self.assertEqual(0, self.storage.deleteOrphanedSampleBinaries()["chunk_files"])
+        self.assertEqual(1, db["sample_binaries.chunks"].count_documents({"files_id": files_id}))
+
+    def _storeBinaryForIds(self, payload, sample_ids):
+        self.storage._getBinaries().put(payload, metadata={"sha256": hashlib.sha256(payload).hexdigest(), "sample_ids": list(sample_ids), "size": len(payload)})
+
+    def testABinaryStoredUnderASampleIdWrittenAsADoubleIsKept(self):
+        """#80: a sample_id written back as a double (an edit in mongosh, say) is read as one, since
+        SampleEntry.fromDict keeps the type, so the binary stored for the sample names it as 5.0;
+        the sweep took that for gone and deleted the binary of a sample that exists. An id that is
+        no number at all, such as a dict, cannot even go in a set, and is left alone."""
+        self.storage.clearStorage()
+        db = self.storage._getDb()
+        sample_a, _ = self._addTwoSamples()
+        db.samples.update_one({"sample_id": sample_a}, {"$set": {"sample_id": float(sample_a)}})
+        sample_entry = self.storage.getSampleById(sample_a)
+        assert sample_entry is not None
+        self.assertTrue(self.storage.storeSampleBinary(sample_entry.sample_id, b"MZ double"))
+        self.assertIsInstance(db["sample_binaries.files"].find_one({})["metadata"]["sample_ids"][0], float)
+        self._storeBinaryForIds(b"MZ dict", [{"sample_id": 4242}])
+        nothing = {"binaries": 0, "stale_sample_ids": 0, "chunk_files": 0}
+        self.assertEqual({"dry_run": True, **nothing}, self.storage.deleteOrphanedSampleBinaries(dry_run=True))
+        self.assertEqual({"dry_run": False, **nothing}, self.storage.deleteOrphanedSampleBinaries())
+        self.assertEqual(b"MZ double", self.storage.getSampleBinary(sample_a))
+        self.assertEqual(2, self._numStoredBinaries())
+
+    def testABinaryWhoseLastSampleIsDeletedDuringTheSweepGoesWithIt(self):
+        """A binary naming a gone sample and one that exists when it is read: the other is deleted
+        before the sweep takes the gone one off, and its release, seeing that one still on the file,
+        keeps it. The sweep's update then leaves no sample on it, and the sweep deletes it there,
+        rather than leaving it under its hash until the next sweep."""
+        self.storage.clearStorage()
+        sample_a, sample_b = self._addTwoSamples()
+        payload = b"MZ" + bytes(range(256)) * 2000
+        self.storage.storeSampleBinary(sample_a, payload)
+        self.storage.storeSampleBinary(sample_b, payload)
+        self._deleteSampleButNotItsBinary(sample_a)
+        look_up, storage = self.storage._existingSampleIds, self.storage
+
+        def look_up_then_delete_b(sample_ids):
+            existing = look_up(sample_ids)
+            storage.deleteSample(sample_b)
+            return existing
+
+        with patch.object(self.storage, "_existingSampleIds", side_effect=look_up_then_delete_b):
+            report = self.storage.deleteOrphanedSampleBinaries()
+        self.assertEqual({"dry_run": False, "binaries": 1, "stale_sample_ids": 0, "chunk_files": 0}, report)
+        self.assertEqual(0, self._numStoredBinaries())
+
+    def testASampleLinkedBetweenTheReadAndTheUpdateStaysOnTheBinary(self):
+        """Only the ids found gone come off a binary that stays: writing back the ids read less the
+        gone ones would drop a sample that a submission of the same bytes linked in between, and
+        leave that sample without its binary."""
+        self.storage.clearStorage()
+        sample_a, sample_b = self._addTwoSamples()
+        sample_c = self._addSample(64 * "c")
+        payload = b"MZ" + bytes(range(256)) * 2000
+        self.storage.storeSampleBinary(sample_a, payload)
+        self.storage.storeSampleBinary(sample_b, payload)
+        self._deleteSampleButNotItsBinary(sample_a)
+        look_up, storage = self.storage._existingSampleIds, self.storage
+
+        def look_up_then_link_c(sample_ids):
+            existing = look_up(sample_ids)
+            storage.storeSampleBinary(sample_c, payload)
+            return existing
+
+        with patch.object(self.storage, "_existingSampleIds", side_effect=look_up_then_link_c):
+            report = self.storage.deleteOrphanedSampleBinaries()
+        self.assertEqual({"dry_run": False, "binaries": 0, "stale_sample_ids": 1, "chunk_files": 0}, report)
+        self.assertEqual([sample_b, sample_c], self.storage._getBinaryFiles().find_one({})["metadata"]["sample_ids"])
+        self.assertEqual(payload, self.storage.getSampleBinary(sample_c))
+        self.assertEqual(1, self._numStoredBinaries())
 
     def _numBandEntries(self):
         db = self.storage._getDb()
@@ -1668,6 +2301,57 @@ class MongoDbStorageTest(MemoryStorageTest):
         rebuild_result = self.storage.rebuildMinhashBandIndex()
         self.assertEqual(len(minhashes), rebuild_result["minhash_functions_indexed"])
         self.assertEqual(bands_before, dumpBands())
+
+    def testAddingMinHashesLooksUpTheirFunctionsInSlices(self):
+        # one $in over every function id of a large import exceeds MongoDB's 16 MB document limit
+        self.storage.addSmdaReport(SmdaReport.fromFile(self.example_file_path))
+        stored_ids = [0, 2, 3, 5, 7]
+        # one id no function carries, between slices, is skipped as before
+        minhashes = [MinHash(function_id=function_id, minhash_signature=[function_id] * 10, minhash_bits=8) for function_id in stored_ids[:3] + [10**6] + stored_ids[3:]]
+        distinct = Collection.distinct
+        looked_up = []
+
+        def recording(collection, key, query, *args, **kwargs):
+            if collection.name == "functions" and key == "function_id":
+                looked_up.append(list(query["function_id"]["$in"]))
+            return distinct(collection, key, query, *args, **kwargs)
+
+        with patch.object(MongoDbStorage, "_MINHASH_UPDATE_BATCH", 2), patch.object(Collection, "distinct", autospec=True, side_effect=recording):
+            self.storage.addMinHashes(minhashes)
+        self.assertEqual([[0, 2], [3, 10**6], [5, 7]], looked_up)
+        database = self.storage._getDb()
+        with_minhash = sorted(document["function_id"] for document in database.functions.find({"minhash": {"$nin": ["", None]}}, {"_id": 0, "function_id": 1}))
+        self.assertEqual(stored_ids, with_minhash)
+
+    def testAddingMinHashesInSlicesWritesWhatOneBatchWrites(self):
+        # addMinHashes bands one band at a time and writes its updates in slices, so that banding an
+        # import does not hold every band's postings at once; posting order and df come out the same
+        def addAndDump(batch_size):
+            self.storage.clearStorage()
+            self.storage.addSmdaReport(SmdaReport.fromFile(self.example_file_path))
+            # functions 2 and 3 share their signature, and with it every band hash
+            signatures = {0: [1] * 10, 2: [7] * 10, 3: [7] * 10, 5: list(range(10)), 7: [7] * 9 + [8], 8: [0x30] * 10}
+            minhashes = [MinHash(function_id=function_id, minhash_signature=signature, minhash_bits=8) for function_id, signature in signatures.items()]
+            with patch.object(MongoDbStorage, "_MINHASH_UPDATE_BATCH", batch_size):
+                self.storage.addMinHashes(minhashes)
+            database = self.storage._getDb()
+            bands = {
+                band_id: sorted((document["band_hash"], document["function_ids"], document["df"]) for document in database["band_%d" % band_id].find({}, {"_id": 0}))
+                for band_id in range(self._storage_config.STORAGE_NUM_BANDS)
+            }
+            functions = sorted((document["function_id"], document["minhash"]) for document in database.functions.find({}, {"_id": 0, "function_id": 1, "minhash": 1}))
+            return bands, functions
+
+        whole = addAndDump(10000)
+        self.assertTrue(all(any(function_ids[:2] == [2, 3] for _, function_ids, _ in band) for band in whole[0].values()))
+        self.assertEqual(whole, addAndDump(1))
+
+    def testRebuildMinhashBandIndexLeavesOutAFunctionWithoutMinhashField(self):
+        """a function document without the field (an upsert racing a deletion) has nothing to band"""
+        self._storageWithBandedSample()
+        self.storage._getDb().functions.update_one({"function_id": 1}, {"$unset": {"minhash": ""}})
+        rebuild_result = self.storage.rebuildMinhashBandIndex()
+        self.assertEqual(6, rebuild_result["minhash_functions_indexed"])
 
     def _storageWithBandedSample(self):
         self.storage.clearStorage()
