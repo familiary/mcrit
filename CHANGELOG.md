@@ -15,6 +15,36 @@ reasoning is still at hand, rather than reconstructing it from the commit log at
 
 ## [Unreleased]
 
+### Changed
+
+- **Pichashes and picblockhashes are stored zero-padded to 16 hex digits (#145, #181)**, so that
+  their string order is their numeric order: the MongoDB backend now answers range conditions on
+  `pichash`, and sorts and pages function searches by it through a new (`_pichash`,
+  `function_id`) index. A new instance is padded from the start. An existing one keeps its
+  variable-width values, and keeps refusing range and sort, until
+  `python -m mcrit.migrations.migrate_pichash_padding --mode pad` has rewritten them and set the
+  `pichash_padded` settings flag, which `/status` reports. `--mode verify` checks the stored
+  widths and `--mode unpad` rolls back.
+  - **Upgrading:** stop the server and workers for `pad` or `unpad` and restart them afterwards.
+    Both refuse to start while the queue collection in the migrated database holds queued or
+    in-progress jobs, unless `--force` is given. A server left running answers a lookup of a value
+    with a leading zero incompletely while the walk rewrites it. On a copy of a production corpus
+    (8,699 samples, 11.76M functions) the first start of this release built the new index in 79 s,
+    and every server and worker start waits for it; `pad` rewrote 2.47M functions, and the functions
+    indexes grew by about 350 MB. After the walk, `pad` reads the collection once more in
+    `function_id` order for values written behind it (`--no-sweep` skips that) and ends with
+    `verify`, one aggregation per collection (`--no-verify` skips it).
+  - The migration drops the two indexes keyed on the stored spelling, `pichash_counts` and the
+    inverted `picblockhashes` index, and marks them incomplete. Until `rebuildPicHashCountIndex()`
+    and `rebuildPicBlockHashIndex()` (`GET /rebuild_picblockhash_index`) have run, both readers
+    use the functions collection, with the same results: on that copy a unique-blocks request took
+    205 s instead of 0.6 s until `rebuildPicBlockHashIndex` had run, which took 5.3 minutes.
+  - Unique-block results and the YARA rules built from them name blocks by the stored hex, so on a
+    padded instance those names are 16 digits wide, and a substring search on `pichash` matches
+    the padded spelling, on both backends: `pichash:?0x4d2` no longer finds `0x00000000000004d2`.
+  - Values outside 0..2^64-1 that an older release stored unchecked (-5 as `"-0x5"`) are left as
+    they are by `pad` and `unpad`, and `verify` reports them until their sample is deleted.
+
 ## [1.17.0] - 2026-12-07
 
 **Minor release: hardened imports and requests, a server that listens on loopback by default, and
