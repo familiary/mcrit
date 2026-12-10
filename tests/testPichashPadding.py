@@ -600,6 +600,7 @@ class PichashSubstringSearchTest(TestCase):
         self.assertEqual(answers[1], answers[0])
 
 
+@pytest.mark.mongo
 class PichashMigrationEquivalenceTest(TestCase):
     """#145: a database written unpadded and then migrated answers what a padded one answers.
 
