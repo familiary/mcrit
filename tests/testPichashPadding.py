@@ -21,6 +21,7 @@ from mcrit.migrations import migrate_pichash_padding
 from mcrit.storage.MongoDbStorage import PICHASH_HEX_DIGITS, MongoDbStorage, encode_pichash_value
 from mcrit.storage.StorageFactory import StorageFactory
 
+from .context import config as context_config
 from .context import getTestMongoServerAndPort
 
 logging.disable(logging.CRITICAL)
@@ -386,7 +387,9 @@ class PichashPaddingTest(TestCase):
     def test_the_one_pass_counts_are_the_query_counts(self):
         """verify counts in one aggregation; it has to agree with the queries the readers use."""
         self._make_legacy()
-        # some of each kind: padded leftovers, values no width spells, a non-list blocks field
+        # some of each kind the encoders could have written: padded leftovers, values no width
+        # spells, a missing pichash. (Shapes they never write, such as a blocks field that is not a
+        # list, are counted differently by the two and left out.)
         first, second, third, fourth = [document["function_id"] for document in self.functions[:4]]
         self.db.functions.update_one({"function_id": first}, {"$set": {"_pichash": encode_pichash_value(0x4D2, padded=True)}})
         self.db.functions.update_one({"function_id": second}, {"$set": {"_pichash": hex(-5)}})
@@ -424,6 +427,40 @@ class PichashPaddingTest(TestCase):
         self.assertEqual(0, migrate_pichash_padding.main(["--mode", "verify", *argv]))
         self.assertEqual(0, migrate_pichash_padding.main(["--mode", "pad", "--force", "--no-verify", *argv]))
         self.assertTrue((self.db.settings.find_one({}) or {}).get("pichash_padded"))
+
+    def test_a_rewrite_leaves_a_value_written_since_it_was_read(self):
+        """A server left running (or --force) may write between the walk's read and its write."""
+        self._make_legacy()
+        document = self.db.functions.find_one({"function_id": self._leading_zero_function()["function_id"]}, migrate_pichash_padding.PROJECTION)
+        assert document is not None
+        update = migrate_pichash_padding.rewrite(document, padded=True)
+        assert update is not None
+        self.db.functions.update_one({"function_id": document["function_id"]}, {"$set": {"_pichash": "0x1234"}})
+        self.assertEqual(0, self.db.functions.bulk_write([update]).modified_count)
+        self.assertEqual("0x1234", self._stored_pichash(document["function_id"]))
+
+    def test_an_interrupted_pad_has_already_given_up_the_derived_indexes(self):
+        self._make_legacy()
+        for _, _, setting in migrate_pichash_padding.DERIVED_INDEXES:
+            self.db.settings.update_one({}, {"$set": {setting: True}})
+        self.db[migrate_pichash_padding.PICHASH_COUNT_COLLECTION].insert_one({"_pichash": "0x4d2", "df": 1})
+        original = pymongo.collection.Collection.bulk_write
+        calls = []
+
+        def failing_second(collection, *args, **kwargs):
+            calls.append(collection.name)
+            if len(calls) == 2:
+                raise RuntimeError("killed")
+            return original(collection, *args, **kwargs)
+
+        with patch.object(pymongo.collection.Collection, "bulk_write", autospec=True, side_effect=failing_second):
+            with self.assertRaises(RuntimeError):
+                migrate_pichash_padding.run(self.db, "pad", batch_size=1)
+        settings = self.db.settings.find_one({}) or {}
+        for collection_name, _, setting in migrate_pichash_padding.DERIVED_INDEXES:
+            self.assertFalse(settings.get(setting), setting)
+            self.assertEqual(0, self.db[collection_name].count_documents({}), collection_name)
+        self.assertFalse(settings.get("pichash_padded"))
 
     def _leading_zero_function(self):
         return next(d for d in self.functions if short_form(d["_pichash"]) != d["_pichash"])
@@ -530,6 +567,39 @@ def with_int_keys(unique_blocks_result):
 
 
 @pytest.mark.mongo
+class PichashSubstringSearchTest(TestCase):
+    """A substring search on pichash matches the stored spelling; the in-memory storage, which
+    reports itself padded, has to answer as a padded MongoDB instance does."""
+
+    def _answers(self, storage, function_id):
+        parser = SearchQueryParser()
+        return {
+            term: function_id in storage.findFunctionByString(parser.parse("pichash:?%s" % term), cursor=FullSearchCursor(None, [("function_id", True)]))
+            for term in ("0x00000000000004d2", "04d2", "0x4d2")
+        }
+
+    def test_both_backends_match_the_padded_spelling(self):
+        with open(EXAMPLE_REPORT) as fjson:
+            report_json = json.load(fjson)
+        answers = []
+        for storage_config in (context_config, build_config()):
+            if storage_config is not context_config:
+                pymongo.MongoClient(*[storage_config.STORAGE_CONFIG.STORAGE_SERVER, int(storage_config.STORAGE_CONFIG.STORAGE_PORT)]).drop_database(DB_NAME)
+                self.addCleanup(lambda: pymongo.MongoClient(storage_config.STORAGE_CONFIG.STORAGE_SERVER, int(storage_config.STORAGE_CONFIG.STORAGE_PORT)).drop_database(DB_NAME))
+            storage = StorageFactory.getStorage(storage_config)
+            storage.clearStorage()
+            report = SmdaReport.fromDict(report_json)
+            assert report is not None
+            smda_function = next(iter(report.getFunctions()))
+            smda_function.pic_hash = 0x4D2
+            sample_entry = storage.addSmdaReport(report)
+            assert sample_entry is not None
+            function_id = next(entry.function_id for entry in storage.getFunctionsBySampleId(sample_entry.sample_id) or [] if entry.pichash == 0x4D2)
+            answers.append(self._answers(storage, function_id))
+        self.assertEqual({"0x00000000000004d2": True, "04d2": True, "0x4d2": False}, answers[1])
+        self.assertEqual(answers[1], answers[0])
+
+
 class PichashMigrationEquivalenceTest(TestCase):
     """#145: a database written unpadded and then migrated answers what a padded one answers.
 
@@ -680,8 +750,13 @@ class PichashMigrationEquivalenceTest(TestCase):
         # sample a is padded now, b and c are not, and blocks shared between them differ in spelling
         self.assertEqual(0, self.legacy_db.functions.count_documents({"sample_id": self.sample_a, **migrate_pichash_padding.unpadded_block_query()}))
         self.assertGreater(self.legacy_db.functions.count_documents({"sample_id": self.sample_b, **migrate_pichash_padding.unpadded_block_query()}), 0)
+        # the interrupted run had already given up the index; a rebuild now keys it on both widths
+        self.assertFalse(self.legacy._isPicBlockHashIndexComplete())
         for index_complete in (True, False):
-            self.legacy._setPicBlockHashIndexComplete(index_complete)
+            if index_complete:
+                self.legacy.rebuildPicBlockHashIndex()
+            else:
+                self.legacy._setPicBlockHashIndexComplete(False)
             for sample_ids in self._sample_sets():
                 self.assertEqual(self.legacy_unique_blocks[tuple(sample_ids)], with_int_keys(self.legacy.getUniqueBlocks(sample_ids)), (index_complete, sample_ids))
         # finishing the migration lands where a fresh instance is

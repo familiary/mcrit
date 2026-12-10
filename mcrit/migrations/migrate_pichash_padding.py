@@ -22,8 +22,9 @@ Modes:
             and verifies as pad does.
 
 Stop the mcrit server and its workers before `pad` and `unpad`. Both refuse to start while the
-job queue holds queued or in-progress jobs, unless --force is given; an idle server holds none,
-so the check does not replace stopping it. A server left running keeps writing the old width,
+job queue holds queued or in-progress jobs, unless --force is given. The queue checked is the
+configured queue collection in the database being migrated, where MCRIT keeps it by default; an
+idle server holds no jobs and so passes the check, which does not replace stopping it. A server left running keeps writing the old width,
 which the sweep catches, and its answers are not reliable meanwhile: a lookup of a value with a
 leading zero reads both spellings in two index scans, and misses the holders rewritten between
 them (on a production copy, 438 of 39,251 holders of one value during `pad`). Storage reads the
@@ -134,11 +135,15 @@ def respell(stored: Any, padded: bool) -> Any:
 def rewrite(document: Dict[str, Any], padded: bool) -> Optional[UpdateOne]:
     """The update that brings one document to the requested width, or None if it is there."""
     update: Dict[str, Any] = {}
+    # each value written only where the document still holds the one read: a write that came
+    # in between, by a server left running, is not overwritten with the old value respelled
+    condition: Dict[str, Any] = {"function_id": document["function_id"]}
     pichash = document.get("_pichash")
     if isinstance(pichash, str):
         wanted = respell(pichash, padded)
         if wanted != pichash:
             update["_pichash"] = wanted
+            condition["_pichash"] = pichash
     block_entries = document.get("_picblockhashes")
     if block_entries:
         wanted_hashes = [respell(entry.get("hash"), padded) for entry in block_entries]
@@ -147,9 +152,10 @@ def rewrite(document: Dict[str, Any], padded: bool) -> Optional[UpdateOne]:
             for position, wanted in enumerate(wanted_hashes):
                 if wanted != block_entries[position].get("hash"):
                     update["_picblockhashes.%d.hash" % position] = wanted
+                    condition["_picblockhashes.%d.hash" % position] = block_entries[position].get("hash")
     if not update:
         return None
-    return UpdateOne({"function_id": document["function_id"]}, {"$set": update})
+    return UpdateOne(condition, {"$set": update})
 
 
 def get_state(db, key):
@@ -160,7 +166,7 @@ def put_state(db, state):
     db[STATE_COLLECTION].replace_one({"_id": state["_id"]}, state, upsert=True)
 
 
-def keyset_pass(db, collection_name: str, padded: bool, batch_size: int, last_function_id=None, on_batch=None) -> Dict[str, int]:
+def keyset_pass(db, collection_name: str, padded: bool, batch_size: int, last_function_id=None, on_batch=None, before_write=None) -> Dict[str, int]:
     """Read the collection in function_id order from after <last_function_id>, rewriting each batch.
 
     function_id order follows its index, so the pass reads the collection front to back instead of
@@ -174,17 +180,20 @@ def keyset_pass(db, collection_name: str, padded: bool, batch_size: int, last_fu
         if not documents:
             break
         updates = [update for update in (rewrite(document, padded) for document in documents) if update is not None]
+        num_rewritten = 0
         if updates:
-            db[collection_name].bulk_write(updates, ordered=False)
+            if before_write is not None:
+                before_write()
+            num_rewritten = db[collection_name].bulk_write(updates, ordered=False).modified_count
         last_function_id = documents[-1]["function_id"]
         seen += len(documents)
-        rewritten += len(updates)
+        rewritten += num_rewritten
         if on_batch is not None:
-            on_batch(last_function_id, len(documents), len(updates))
+            on_batch(last_function_id, len(documents), num_rewritten)
     return {"seen": seen, "rewritten": rewritten}
 
 
-def walk(db, collection_name: str, padded: bool, batch_size: int, sweep: bool = True) -> Dict[str, Any]:
+def walk(db, collection_name: str, padded: bool, batch_size: int, sweep: bool = True, before_write=None) -> Dict[str, Any]:
     mode = "pad" if padded else "unpad"
     state = get_state(db, "%s:%s" % (mode, collection_name))
     if state["started_at"] is None:
@@ -199,12 +208,12 @@ def walk(db, collection_name: str, padded: bool, batch_size: int, sweep: bool = 
             elapsed = time.perf_counter() - started
             log("  %d seen, %d rewritten, %.0f docs/s" % (state["seen"], state["rewritten"], state["seen"] / max(elapsed, 1e-9)))
 
-    keyset_pass(db, collection_name, padded, batch_size, state["last_function_id"], on_batch=record)
+    keyset_pass(db, collection_name, padded, batch_size, state["last_function_id"], on_batch=record, before_write=before_write)
     # documents the first pass did not see: written below its cursor by a server that was still
     # running, or left by an interrupted earlier run. A second pass from the start finds them in
     # the same order, rather than a regex on the stored values, which MongoDB applies to every
     # fetched document of the hash index.
-    swept = keyset_pass(db, collection_name, padded, batch_size)["rewritten"] if sweep else 0
+    swept = keyset_pass(db, collection_name, padded, batch_size, before_write=before_write)["rewritten"] if sweep else 0
     state["finished_at"] = datetime.now(UTC).isoformat()
     put_state(db, state)
     elapsed = time.perf_counter() - started
@@ -314,12 +323,22 @@ def run(db, mode: str, batch_size: int = 2000, sweep: bool = True, verify_after:
         return result
     padded = mode == "pad"
     flag_before = bool((db.settings.find_one({}) or {}).get("pichash_padded", False))
+    invalidated = []
+
+    def invalidate_once():
+        # before the first write rather than after the walk: a run that is interrupted would leave
+        # the indexes keyed on a spelling the functions no longer all hold, and a sample deleted
+        # meanwhile would not be taken out of them
+        if not invalidated:
+            invalidate_derived_indexes(db)
+            invalidated.append(True)
+
     for collection_name in COLLECTIONS:
-        result[collection_name] = walk(db, collection_name, padded, batch_size, sweep=sweep)
+        result[collection_name] = walk(db, collection_name, padded, batch_size, sweep=sweep, before_write=invalidate_once)
     # a re-run that found nothing to rewrite (the counts carry over from an interrupted run, so
     # that one still counts) leaves the spelling, and the indexes built on it, as they were
     changed = flag_before != padded or any(result[name]["rewritten"] + result[name]["swept"] for name in COLLECTIONS)
-    set_flag(db, padded, invalidate=changed)
+    set_flag(db, padded, invalidate=changed and not invalidated)
     if verify_after:
         result.update(verify(db))
     return result

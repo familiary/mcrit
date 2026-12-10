@@ -104,11 +104,12 @@ class MemorySearchTranspiler(BaseVisitor):
             inverse = node.operator == "!?"
 
             def matches(value):
-                # matched as MongoDB stores the value: a datetime as text, a pichash in hex
+                # matched as MongoDB stores the value: a datetime as text, a pichash in hex, 16
+                # digits wide as on a padded instance, which is what this storage reports (#145)
                 if isinstance(value, datetime.datetime):
                     value = value.strftime(TIMESTAMP_FORMAT)
                 elif node.field == "pichash" and isinstance(value, int):
-                    value = hex(value)
+                    value = "0x%016x" % value
                 # a regex never matches a missing or non-string value in MongoDB, so "!?" always does
                 return isinstance(value, str) and regex.search(value) is not None
 
