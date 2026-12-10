@@ -16,6 +16,7 @@ from mcrit.config.StorageConfig import StorageConfig
 from mcrit.index.MinHashIndex import MinHashIndex
 from mcrit.index.SearchCursor import FullSearchCursor, MinimalSearchCursor
 from mcrit.index.SearchQueryParser import SearchQueryParser
+from mcrit.libs.mongoqueue import DEFAULT_INSERT
 from mcrit.migrations import migrate_pichash_padding
 from mcrit.storage.MongoDbStorage import PICHASH_HEX_DIGITS, MongoDbStorage, encode_pichash_value
 from mcrit.storage.StorageFactory import StorageFactory
@@ -102,7 +103,7 @@ class PichashMigrationConnectionTest(TestCase):
             uris.append(uri)
             return pymongo.MongoClient(uri, connect=False)
 
-        def record_run(db, mode, batch):
+        def record_run(db, mode, batch, **options):
             databases.append(db.name)
             db.client.close()
             return {}
@@ -352,6 +353,77 @@ class PichashPaddingTest(TestCase):
         self.assertTrue(all(is_padded(document["_pichash"]) for document in self.db.functions.find({"function_id": {"$nin": [negative, wide, operator]}})))
         self.storage._pichash_padded = None
         self.assertEqual(len(self.functions), len(self.storage.getFunctionsBySampleId(self.sample_id) or []))
+
+    def _stored_pichash(self, function_id):
+        document = self.db.functions.find_one({"function_id": function_id})
+        assert document is not None
+        return document["_pichash"]
+
+    def test_the_unpad_sweep_does_not_stop_at_a_batch_with_nothing_to_rewrite(self):
+        """The sweep used to fetch the 16-digit values in natural order and stop at the first batch
+        that held no leading zero, leaving a value written below the walk's cursor padded, where
+        1.17.0 does not find it after a rollback."""
+        last_function_id = max(document["function_id"] for document in self.functions)
+        late = self._leading_zero_function()["function_id"]
+        # an interrupted unpad whose cursor has passed every function, then a padded write below it
+        migrate_pichash_padding.put_state(self.db, {"_id": "unpad:functions", "last_function_id": last_function_id, "seen": 0, "rewritten": 0, "started_at": "then"})
+        stored_before = self._stored_pichash(late)
+        self.assertNotEqual(short_form(stored_before), stored_before)
+        result = migrate_pichash_padding.walk(self.db, "functions", padded=False, batch_size=2)
+        self.assertGreaterEqual(result["swept"], 1)
+        self.assertEqual(short_form(stored_before), self._stored_pichash(late))
+        self.assertTrue(all(value == short_form(value) for value in self._stored_pichashes() + self._stored_blockhashes()))
+
+    def test_without_the_sweep_a_value_below_the_cursor_stays(self):
+        last_function_id = max(document["function_id"] for document in self.functions)
+        late = self._leading_zero_function()["function_id"]
+        migrate_pichash_padding.put_state(self.db, {"_id": "unpad:functions", "last_function_id": last_function_id, "seen": 0, "rewritten": 0, "started_at": "then"})
+        stored_before = self._stored_pichash(late)
+        result = migrate_pichash_padding.walk(self.db, "functions", padded=False, batch_size=2, sweep=False)
+        self.assertEqual(0, result["swept"])
+        self.assertEqual(stored_before, self._stored_pichash(late))
+
+    def test_the_one_pass_counts_are_the_query_counts(self):
+        """verify counts in one aggregation; it has to agree with the queries the readers use."""
+        self._make_legacy()
+        # some of each kind: padded leftovers, values no width spells, a non-list blocks field
+        first, second, third, fourth = [document["function_id"] for document in self.functions[:4]]
+        self.db.functions.update_one({"function_id": first}, {"$set": {"_pichash": encode_pichash_value(0x4D2, padded=True)}})
+        self.db.functions.update_one({"function_id": second}, {"$set": {"_pichash": hex(-5)}})
+        self.db.functions.update_one({"function_id": third}, {"$set": {"_pichash": {"$eq": "0x5"}}})
+        with_blocks = [document["function_id"] for document in self.functions if document.get("_picblockhashes")]
+        self.db.functions.update_one({"function_id": with_blocks[0]}, {"$set": {"_picblockhashes.0.hash": encode_pichash_value(0x77, padded=True)}})
+        self.db.functions.update_one({"function_id": with_blocks[1]}, {"$set": {"_picblockhashes.0.hash": hex(-7)}})
+        self.db.functions.update_one({"function_id": fourth}, {"$unset": {"_pichash": ""}})
+        functions = self.db.functions
+        expected = {
+            "documents": functions.count_documents({}),
+            "unpadded_pichashes": functions.count_documents(migrate_pichash_padding.unpadded_query()),
+            "padded_pichashes": functions.count_documents(migrate_pichash_padding.padded_query()),
+            "documents_with_unpadded_blockhashes": functions.count_documents(migrate_pichash_padding.unpadded_block_query()),
+            "documents_with_padded_blockhashes": functions.count_documents(migrate_pichash_padding.padded_block_query()),
+            "unspellable_pichashes": functions.count_documents(migrate_pichash_padding.unspellable_query()),
+            "documents_with_unspellable_blockhashes": functions.count_documents(migrate_pichash_padding.unspellable_block_query()),
+        }
+        self.assertEqual(2, expected["unspellable_pichashes"])
+        self.assertEqual(1, expected["documents_with_unspellable_blockhashes"])
+        self.assertGreater(expected["padded_pichashes"], 0)
+        self.assertEqual(expected, migrate_pichash_padding.count_spellings(self.db, "functions"))
+
+    def test_pad_and_unpad_refuse_while_jobs_are_queued_or_running(self):
+        server, port = getTestMongoServerAndPort()
+        self._make_legacy()
+        job = dict(DEFAULT_INSERT, attempts_left=3, method="updateMinHashesForSample")
+        self.db[QueueConfig().QUEUE_MONGODB_COLLECTION_NAME].insert_one(job)
+        argv = ["--host", server, "--port", str(port), "--db", DB_NAME]
+        for mode in ("pad", "unpad"):
+            self.assertEqual(1, migrate_pichash_padding.main(["--mode", mode, *argv]), mode)
+        self.assertFalse((self.db.settings.find_one({}) or {}).get("pichash_padded"))
+        self.assertTrue(all(value == short_form(value) for value in self._stored_pichashes()))
+        # verify reads only
+        self.assertEqual(0, migrate_pichash_padding.main(["--mode", "verify", *argv]))
+        self.assertEqual(0, migrate_pichash_padding.main(["--mode", "pad", "--force", "--no-verify", *argv]))
+        self.assertTrue((self.db.settings.find_one({}) or {}).get("pichash_padded"))
 
     def _leading_zero_function(self):
         return next(d for d in self.functions if short_form(d["_pichash"]) != d["_pichash"])

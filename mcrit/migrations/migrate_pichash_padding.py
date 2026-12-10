@@ -11,19 +11,23 @@ cursor needs to page a pichash-sorted function search.
 Modes:
   pad     - the migration: rewrite every unpadded value in place, batched by function_id
             (resumable: progress is a keyset cursor in a state document, a killed run costs
-            one batch). A final sweep catches documents the walk did not see, then the
-            settings flag `pichash_padded` is set, which switches every reader and writer
-            of the instance to the padded shape.
+            one batch). A second walk over function_id, the sweep, catches documents the first
+            did not see; --no-sweep skips it when nothing could have written meanwhile. Then the
+            settings flag `pichash_padded` is set, which switches every reader and writer of the
+            instance to the padded shape, and verify runs, unless --no-verify is given.
   verify  - count the values that are still unpadded and check the flag against them;
             exits 1 when the flag says padded but unpadded values remain, or when values
             outside 0..2**64-1 are stored, which neither mode can rewrite.
-  unpad   - rollback: rewrite every value with `hex()` again and clear the flag.
+  unpad   - rollback: rewrite every value with `hex()` again and clear the flag; it sweeps
+            and verifies as pad does.
 
-Stop the mcrit server and its workers before `pad`: while the flag is unset they keep
-writing unpadded values, which `pad` would have to be re-run for (it is idempotent, and
-`verify` reports leftovers). Storage reads the flag once per process, so restart them
-afterwards. Until the flag is set, all readers accept both widths, so the instance keeps
-answering correctly during the walk; only range and sort by pichash stay rejected.
+Stop the mcrit server and its workers before `pad` and `unpad`. Both refuse to start while the
+job queue holds queued or in-progress jobs, unless --force is given; an idle server holds none,
+so the check does not replace stopping it. A server left running keeps writing the old width,
+which the sweep catches, and its answers are not reliable meanwhile: a lookup of a value with a
+leading zero reads both spellings in two index scans, and misses the holders rewritten between
+them (on a production copy, 438 of 39,251 holders of one value during `pad`). Storage reads the
+flag once per process, so restart them afterwards.
 
 Two derived indexes are keyed on the stored spelling and would silently disagree with the
 rewritten functions: the PicHash count index (`pichash_counts`, MINHASH_PICHASH_MAX_MATCHES),
@@ -54,6 +58,7 @@ from typing import Any, Dict, List, Optional
 from pymongo import ASCENDING, MongoClient, UpdateOne
 
 from mcrit.config.McritConfig import McritConfig
+from mcrit.libs.mongoqueue import MongoQueue
 from mcrit.storage.MongoDbStorage import PICHASH_HEX_DIGITS, PICHASH_MAX_VALUE, MongoDbStorage, encode_pichash_value
 
 STATE_COLLECTION = "pichash_padding_state"
@@ -155,15 +160,14 @@ def put_state(db, state):
     db[STATE_COLLECTION].replace_one({"_id": state["_id"]}, state, upsert=True)
 
 
-def walk(db, collection_name: str, padded: bool, batch_size: int) -> Dict[str, Any]:
-    mode = "pad" if padded else "unpad"
-    state = get_state(db, "%s:%s" % (mode, collection_name))
-    if state["started_at"] is None:
-        state["started_at"] = datetime.now(UTC).isoformat()
-    last_function_id = state["last_function_id"]
-    seen, rewritten = state["seen"], state["rewritten"]
-    started = time.perf_counter()
-    log("%s %s from function_id > %s" % (mode, collection_name, last_function_id))
+def keyset_pass(db, collection_name: str, padded: bool, batch_size: int, last_function_id=None, on_batch=None) -> Dict[str, int]:
+    """Read the collection in function_id order from after <last_function_id>, rewriting each batch.
+
+    function_id order follows its index, so the pass reads the collection front to back instead of
+    fetching documents in hash order, as a regex on the multikey hash index would. It never stops
+    early: a batch with nothing to rewrite is followed by the next one.
+    """
+    seen = rewritten = 0
     while True:
         query = {} if last_function_id is None else {"function_id": {"$gt": last_function_id}}
         documents = list(db[collection_name].find(query, PROJECTION).sort("function_id", ASCENDING).limit(batch_size))
@@ -175,27 +179,37 @@ def walk(db, collection_name: str, padded: bool, batch_size: int) -> Dict[str, A
         last_function_id = documents[-1]["function_id"]
         seen += len(documents)
         rewritten += len(updates)
-        state.update({"last_function_id": last_function_id, "seen": seen, "rewritten": rewritten})
+        if on_batch is not None:
+            on_batch(last_function_id, len(documents), len(updates))
+    return {"seen": seen, "rewritten": rewritten}
+
+
+def walk(db, collection_name: str, padded: bool, batch_size: int, sweep: bool = True) -> Dict[str, Any]:
+    mode = "pad" if padded else "unpad"
+    state = get_state(db, "%s:%s" % (mode, collection_name))
+    if state["started_at"] is None:
+        state["started_at"] = datetime.now(UTC).isoformat()
+    started = time.perf_counter()
+    log("%s %s from function_id > %s" % (mode, collection_name, state["last_function_id"]))
+
+    def record(last_function_id, num_seen, num_rewritten):
+        state.update({"last_function_id": last_function_id, "seen": state["seen"] + num_seen, "rewritten": state["rewritten"] + num_rewritten})
         put_state(db, state)
-        if seen % (batch_size * 10) == 0:
+        if state["seen"] % (batch_size * 10) == 0:
             elapsed = time.perf_counter() - started
-            log("  %d seen, %d rewritten, %.0f docs/s" % (seen, rewritten, seen / max(elapsed, 1e-9)))
-    # documents the keyset walk did not see: written below the cursor by a server that was
-    # still running, or left by an interrupted earlier run
-    leftover_query = {"$or": [unpadded_query(), unpadded_block_query()]} if padded else {"$or": [padded_query(), padded_block_query()]}
-    swept = 0
-    while True:
-        documents = list(db[collection_name].find(leftover_query, PROJECTION).limit(batch_size))
-        updates = [update for update in (rewrite(document, padded) for document in documents) if update is not None]
-        if not updates:
-            break
-        db[collection_name].bulk_write(updates, ordered=False)
-        swept += len(updates)
+            log("  %d seen, %d rewritten, %.0f docs/s" % (state["seen"], state["rewritten"], state["seen"] / max(elapsed, 1e-9)))
+
+    keyset_pass(db, collection_name, padded, batch_size, state["last_function_id"], on_batch=record)
+    # documents the first pass did not see: written below its cursor by a server that was still
+    # running, or left by an interrupted earlier run. A second pass from the start finds them in
+    # the same order, rather than a regex on the stored values, which MongoDB applies to every
+    # fetched document of the hash index.
+    swept = keyset_pass(db, collection_name, padded, batch_size)["rewritten"] if sweep else 0
     state["finished_at"] = datetime.now(UTC).isoformat()
     put_state(db, state)
     elapsed = time.perf_counter() - started
-    log("done %s: %d seen, %d rewritten, %d swept, %.1f s" % (collection_name, seen, rewritten, swept, elapsed))
-    return {"seen": seen, "rewritten": rewritten, "swept": swept, "seconds": elapsed}
+    log("done %s: %d seen, %d rewritten, %d swept, %.1f s" % (collection_name, state["seen"], state["rewritten"], swept, elapsed))
+    return {"seen": state["seen"], "rewritten": state["rewritten"], "swept": swept, "seconds": elapsed}
 
 
 def invalidate_derived_indexes(db) -> None:
@@ -222,20 +236,54 @@ def set_flag(db, padded: bool, invalidate: bool = True) -> None:
     log("settings.pichash_padded = %s" % padded)
 
 
+def _matches(value: Any, pattern: str) -> Dict[str, Any]:
+    """An aggregation expression: <value> is a string matching <pattern>. $regexMatch refuses other types."""
+    return {"$cond": [{"$eq": [{"$type": value}, "string"]}, {"$regexMatch": {"input": value, "regex": pattern}}, False]}
+
+
+def _any_block(pattern: str, negate: bool = False) -> Dict[str, Any]:
+    """An aggregation expression: some block hash of the document matches <pattern>, or with <negate>, does not."""
+    matches = _matches("$$block.hash", pattern)
+    return {
+        "$anyElementTrue": [
+            {
+                "$map": {
+                    "input": {"$cond": [{"$isArray": "$_picblockhashes"}, "$_picblockhashes", []]},
+                    "as": "block",
+                    "in": {"$not": [matches]} if negate else matches,
+                }
+            }
+        ]
+    }
+
+
+def count_spellings(db, collection_name: str) -> Dict[str, int]:
+    """What verify counts, in one pass over the collection instead of one scan per count."""
+    unpadded = "^0x[0-9a-f]{1,%d}$" % (PICHASH_HEX_DIGITS - 1)
+    padded = "^0x[0-9a-f]{%d}$" % PICHASH_HEX_DIGITS
+    flags = {
+        "unpadded_pichashes": _matches("$_pichash", unpadded),
+        "padded_pichashes": _matches("$_pichash", padded),
+        "documents_with_unpadded_blockhashes": _any_block(unpadded),
+        "documents_with_padded_blockhashes": _any_block(padded),
+        # a stored value that is not null and that no width spells: "-0x5", 2**64 or more, not a string
+        "unspellable_pichashes": {"$and": [{"$not": [{"$in": [{"$type": "$_pichash"}, ["missing", "null"]]}]}, {"$not": [_matches("$_pichash", SPELLABLE_PATTERN)]}]},
+        "documents_with_unspellable_blockhashes": _any_block(SPELLABLE_PATTERN, negate=True),
+    }
+    pipeline = [
+        {"$project": {"_id": 0, **{name: {"$cond": [expression, 1, 0]} for name, expression in flags.items()}}},
+        {"$group": {"_id": None, "documents": {"$sum": 1}, **{name: {"$sum": "$" + name} for name in flags}}},
+    ]
+    result = next(db[collection_name].aggregate(pipeline, allowDiskUse=True), None) or {}
+    return {name: int(result.get(name, 0)) for name in ["documents", *flags]}
+
+
 def verify(db) -> Dict[str, Any]:
     settings = db.settings.find_one({}, {"pichash_padded": 1, "_id": 0}) or {}
     flag = bool(settings.get("pichash_padded", False))
     report: Dict[str, Any] = {"pichash_padded": flag, "collections": {}, "problems": []}
     for collection_name in COLLECTIONS:
-        counts = {
-            "documents": db[collection_name].count_documents({}),
-            "unpadded_pichashes": db[collection_name].count_documents(unpadded_query()),
-            "padded_pichashes": db[collection_name].count_documents(padded_query()),
-            "documents_with_unpadded_blockhashes": db[collection_name].count_documents(unpadded_block_query()),
-            "documents_with_padded_blockhashes": db[collection_name].count_documents(padded_block_query()),
-            "unspellable_pichashes": db[collection_name].count_documents(unspellable_query()),
-            "documents_with_unspellable_blockhashes": db[collection_name].count_documents(unspellable_block_query()),
-        }
+        counts = count_spellings(db, collection_name)
         report["collections"][collection_name] = counts
         # only one direction is a problem: a 16-digit value is legitimate under either encoding
         # (most 64 bit pichashes have no leading zero), an unpadded one only while the flag is unset
@@ -259,7 +307,7 @@ def verify(db) -> Dict[str, Any]:
     return report
 
 
-def run(db, mode: str, batch_size: int = 2000) -> Dict[str, Any]:
+def run(db, mode: str, batch_size: int = 2000, sweep: bool = True, verify_after: bool = True) -> Dict[str, Any]:
     result: Dict[str, Any] = {"mode": mode, "utc": datetime.now(UTC).isoformat()}
     if mode == "verify":
         result.update(verify(db))
@@ -267,19 +315,27 @@ def run(db, mode: str, batch_size: int = 2000) -> Dict[str, Any]:
     padded = mode == "pad"
     flag_before = bool((db.settings.find_one({}) or {}).get("pichash_padded", False))
     for collection_name in COLLECTIONS:
-        result[collection_name] = walk(db, collection_name, padded, batch_size)
+        result[collection_name] = walk(db, collection_name, padded, batch_size, sweep=sweep)
     # a re-run that found nothing to rewrite (the counts carry over from an interrupted run, so
     # that one still counts) leaves the spelling, and the indexes built on it, as they were
     changed = flag_before != padded or any(result[name]["rewritten"] + result[name]["swept"] for name in COLLECTIONS)
     set_flag(db, padded, invalidate=changed)
-    result.update(verify(db))
+    if verify_after:
+        result.update(verify(db))
     return result
+
+
+def count_active_jobs(db, queue_collection_name: str) -> int:
+    """How many jobs the queue holds as queued or in progress, by the queue's own state queries."""
+    states = MongoQueue._STATE_QUERIES
+    return db[queue_collection_name].count_documents({"$or": [states["queued"], states["in_progress"]]})
 
 
 def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--mode", choices=["pad", "verify", "unpad"], required=True)
-    storage_config = McritConfig().STORAGE_CONFIG
+    config = McritConfig()
+    storage_config = config.STORAGE_CONFIG
     parser.add_argument("--host", default=storage_config.STORAGE_SERVER)
     # a string, as in the config: an empty port is how a host list is configured
     parser.add_argument("--port", default=storage_config.STORAGE_PORT)
@@ -287,6 +343,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--uri", default=None, help="complete MongoDB URI; replaces host, port and the configured credentials and flags")
     parser.add_argument("--batch", type=int, default=2000)
     parser.add_argument("--out", default=None)
+    parser.add_argument("--force", action="store_true", help="pad or unpad even while the job queue holds queued or in-progress jobs")
+    parser.add_argument("--no-sweep", action="store_true", help="skip the second walk; only when no server or worker could have written meanwhile")
+    parser.add_argument("--no-verify", action="store_true", help="skip the verify that pad and unpad end with")
     args = parser.parse_args(argv)
 
     # the URI MongoDbStorage itself connects with (STORAGE_MONGODB_* credentials and flags), so a
@@ -303,7 +362,15 @@ def main(argv: Optional[List[str]] = None) -> int:
         db = MongoClient(uri, connect=True)[db_name]
     # the database name only: the URI can carry a password
     log("database %s" % db.name)
-    result = run(db, args.mode, args.batch)
+    if args.mode != "verify":
+        # a running MCRIT keeps writing the old width behind the walk; its jobs are the visible sign of one
+        queue_collection_name = config.QUEUE_CONFIG.QUEUE_MONGODB_COLLECTION_NAME
+        num_active_jobs = count_active_jobs(db, queue_collection_name)
+        if num_active_jobs and not args.force:
+            log("%s.%s holds %d queued or in-progress jobs; stop the server and workers first, or pass --force" % (db.name, queue_collection_name, num_active_jobs))
+            return 1
+        log("%s.%s: %d queued or in-progress jobs" % (db.name, queue_collection_name, num_active_jobs))
+    result = run(db, args.mode, args.batch, sweep=not args.no_sweep, verify_after=not args.no_verify)
     print(json.dumps(result, indent=2, default=str))
     if args.out:
         with open(args.out, "w") as handle:
