@@ -1,8 +1,9 @@
 import datetime
 import json
 import re
-from typing import TYPE_CHECKING, Any, Dict, Optional
+from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
+from mcrit.libs.tags import tagsOfEntryDict
 from mcrit.libs.utility import decode_two_complement, encode_two_complement
 
 # how a sample's timestamp is stored and sent; its text order is the chronological order
@@ -35,6 +36,8 @@ class SampleEntry:
     summary: Optional[str]
     statistics: Dict[str, int]
     timestamp: Optional[datetime.datetime]
+    # free labels an analyst attached, normalised by mcrit.libs.tags (#53)
+    tags: List[str]
 
     SHA256_PATTERN = re.compile(r"[0-9a-fA-F]{64}")
 
@@ -47,6 +50,7 @@ class SampleEntry:
     def __init__(self, smda_report: Optional["SmdaReport"], sample_id=-1, family_id=0, sha256_verified: Optional[bool] = None):
         self.sample_id = sample_id
         self.family_id = family_id
+        self.tags = []
         self.sha256_verified = sha256_verified
         if smda_report:
             self.architecture = smda_report.architecture or ""
@@ -157,6 +161,7 @@ class SampleEntry:
             "sha256_verified": self.sha256_verified,
             "smda_version": self.smda_version,
             "statistics": self.statistics,
+            "tags": list(self.tags),
             "timestamp": self.timestamp.strftime(TIMESTAMP_FORMAT) if self.timestamp is not None else None,
             "version": self.version,
         }
@@ -186,6 +191,8 @@ class SampleEntry:
         statistics = entry_dict.get("statistics")
         sample_entry.statistics = statistics if isinstance(statistics, dict) else {}
         sample_entry.timestamp = cls._parseTimestamp(entry_dict.get("timestamp"))
+        # samples stored before #53 carry no tags
+        sample_entry.tags = tagsOfEntryDict(entry_dict)
         return sample_entry
 
     @staticmethod
