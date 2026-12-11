@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "mcrit"
-version = "1.16.0"
+version = "1.17.0"
 description = "MCRIT is a framework created for simplified application of the MinHash algorithm to code similarity."
 readme = { file = "README.md", content-type = "text/markdown" }
 requires-python = ">=3.12"
@@ -65,7 +65,7 @@ dev = [
     # found #186, a parameter that had been silently ignored for as long as it existed. Take the
     # bump in its own change once the tree is clean under the new version, and never merge a red
     # one - during a deep PR queue it reddens every open branch for reasons unrelated to them.
-    "ty==0.0.84",
+    "ty==0.0.112",
 ]
 
 [project.urls]
