@@ -116,6 +116,7 @@ class ServedAppTest(unittest.TestCase):
         "/rebuild_picblockhash_index",
         "/rebuild_function_range_index",
         "/rebuild_band_df_index",
+        "/rebuild_pichash_count_index",
         "/band_df_cutoff_coverage",
         "/recalculate_pichashes",
         "/recalculate_minhashes",

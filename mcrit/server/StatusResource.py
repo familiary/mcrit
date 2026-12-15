@@ -157,6 +157,14 @@ class StatusResource:
         return
 
     @timing
+    def on_get_rebuild_pichash_count_index(self, req, resp):
+        """Schedule a job that recounts how many functions hold each pichash, the counts MINHASH_PICHASH_MAX_MATCHES caps by. Answers the job id."""
+        index_report = self.index.rebuildPicHashCountIndex(force_recalculation=True)
+        resp.data = jsonify({"status": "successful", "data": index_report})
+        db_log_msg(self.index, req, "StatusResource.on_get_rebuild_pichash_count_index - success.")
+        return
+
+    @timing
     def on_post_delete_orphaned_queue_files(self, req, resp):
         """Schedule a job that deletes the GridFS files and chunks no job refers to any more; with ``dry_run=true`` it only counts them. Answers the job id."""
         self._schedule_orphan_sweep(req, resp, self.index.deleteOrphanedQueueFiles, "on_post_delete_orphaned_queue_files")

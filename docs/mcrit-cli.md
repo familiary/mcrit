@@ -149,3 +149,16 @@ $ mcrit client queue
 64131888fbb4d9d4a029164d 6413188c15e4f20d519b35ba | 2023-03-16T13:24:24.707Z 2023-03-16T13:24:24.755Z 2023-03-16T13:24:28.366Z | addBinarySample(None, ca29de1dc8817868c93e54b09f557fe14e40083c0955294df5bd91f52ba469c8_unpacked, win.wannacry, , False, 0, 32) - 1
 641316eefbb4d9d4a029164a 641316f115e4f20d519b322b | 2023-03-16T13:17:34.834Z 2023-03-16T13:17:34.859Z 2023-03-16T13:17:37.238Z | addBinarySample(None, 766d7d591b9ec1204518723a1e5940fd6ac777f606ed64e731fd91b0b4c3d9fc_dump_0x10000000, win.contopee, , True, 268435456, 32) - 1
 ```
+
+## Rebuild
+
+This command schedules a job that rebuilds one of the storage's indexes, the same as the server's `GET /rebuild_*` routes, and prints the job's id, e.g.:
+
+```bash
+usage: mcrit client rebuild [-h] {band_df,function_range,index,picblockhash,pichash_count}
+
+$ mcrit client rebuild pichash_count
+Scheduled job 6760a1f2c3d4e5f6a7b8c9d0.
+```
+
+`pichash_count` recounts the holders behind `MINHASH_PICHASH_MAX_MATCHES` and only matters on an instance that sets it.

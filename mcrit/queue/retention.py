@@ -21,6 +21,7 @@ TRANSIENT_JOB_METHODS = frozenset(
         "rebuildFunctionRangeIndex",
         "rebuildIndex",
         "rebuildPicBlockHashIndex",
+        "rebuildPicHashCountIndex",
         "recalculateMinHashes",
         "recalculatePicHashes",
         "recomputeFamilyStats",

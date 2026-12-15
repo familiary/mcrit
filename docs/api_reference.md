@@ -51,6 +51,7 @@ A query parameter given more than once answers 400 naming it (`RepeatedParameter
 | `GET` | `/rebuild_function_range_index` | Schedule a job that rebuilds the function->sample range index two-stage matching needs. Answers the job id. | `rebuildFunctionRangeIndex` |
 | `GET` | `/rebuild_index` | Schedule a job that drops the band index and rebuilds it from the stored minhashes. Answers the job id. | `rebuildIndex` |
 | `GET` | `/rebuild_picblockhash_index` | Schedule a job that rebuilds the inverted picblockhash index getUniqueBlocks reads. Answers the job id. | `rebuildPicBlockHashIndex` |
+| `GET` | `/rebuild_pichash_count_index` | Schedule a job that recounts how many functions hold each pichash, the counts MINHASH_PICHASH_MAX_MATCHES caps by. Answers the job id. | `rebuildPicHashCountIndex` |
 | `GET` | `/recalculate_minhashes` | Schedule a job that drops every minhash and recalculates all of them. Answers the job id. | `recalculateMinHashes` |
 | `GET` | `/recalculate_pichashes` | Schedule a job that recalculates the pichashes of every sample hashed with an older smda. Answers the job id. | `recalculatePicHashes` |
 | `POST` | `/recompute_family_stats` | Schedule a job that sets every family's sample, function and library counters from the collections, recreating missing family documents. Answers the job id. | `recomputeFamilyStats` |

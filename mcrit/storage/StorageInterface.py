@@ -1096,6 +1096,18 @@ class StorageInterface:
         """Whether band documents carry a trustworthy df; the cutoff falls back when they do not."""
         raise NotImplementedError
 
+    def rebuildPicHashCountIndex(self, progress_reporter=None) -> int:
+        """Recount how many functions hold each pichash, from the stored functions.
+
+        The counts back MINHASH_PICHASH_MAX_MATCHES. Until a rebuild has completed the cap does not
+        trust them and counts the holders per query instead, which is correct but slow.
+        Args:
+            progress_reporter: optional progress reporter, whose step() is called once per batch
+        Returns:
+            the number of distinct pichashes counted
+        """
+        raise NotImplementedError
+
     # Whether this backend's candidate lookup honours STORAGE_BAND_DF_CUTOFF at all. The coverage
     # report says so, because a backend that ignores the cutoff skips nothing, whatever it counts.
     APPLIES_BAND_DF_CUTOFF = False

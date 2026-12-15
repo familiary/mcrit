@@ -15,6 +15,17 @@ reasoning is still at hand, rather than reconstructing it from the commit log at
 
 ## [Unreleased]
 
+### Added
+
+- **`GET /rebuild_pichash_count_index`** schedules `rebuildPicHashCountIndex` as a job, like the
+  other `rebuild_*` routes, with `McritClient.rebuildPicHashCountIndex()` and
+  `mcrit client rebuild pichash_count` (#325, #326). Until now the counts behind
+  `MINHASH_PICHASH_MAX_MATCHES` could only be rebuilt from Python. It only matters on an instance
+  that sets that knob; in the 1.17.0 rehearsal it took 4.5 minutes on 11.7M functions (#325).
+  The new `mcrit client rebuild` takes the other indexes too: `band_df`, `function_range`, `index`
+  and `picblockhash`. MemoryStorage counts live and has nothing to rebuild, so the job answers 0
+  there.
+
 ## [1.17.0] - 2026-12-07
 
 **Minor release: hardened imports and requests, a server that listens on loopback by default, and
