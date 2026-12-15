@@ -200,7 +200,13 @@ class Worker(QueueRemoteCallee):
         if version is not None:
             SMDA_REPORT.version = version
         # smda hashes the buffer it was given; the sample is only as verified as that hash is the upload's
-        sample_entry = self._addReport(SMDA_REPORT, sha256_verified=SMDA_REPORT.sha256 == binary_sha256)
+        try:
+            sample_entry = self._addReport(SMDA_REPORT, sha256_verified=SMDA_REPORT.sha256 == binary_sha256)
+        finally:
+            # nothing stored depends on the report, whose functions, blocks and instructions point
+            # back at it: without this, every disassembly stays in the worker's memory until a
+            # full collector pass finds the loop (#324)
+            SMDA_REPORT.release()
         LOGGER.info("Disassembled and indexed sample: %s", sample_entry)
         if sample_entry is None:
             return None

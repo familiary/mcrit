@@ -15,6 +15,18 @@ reasoning is still at hand, rather than reconstructing it from the commit log at
 
 ## [Unreleased]
 
+### Changed
+
+- **smda 5.1.1 or newer is required**, for `SmdaReport.release()` (#324, #327). A worker releases
+  each report it disassembled once it is stored, and so do the server for a report posted to
+  `/samples` and `mcrit client submit` without `--worker` for each one it sent. Functions, blocks
+  and instructions point back at their report, so until now every dropped report stayed in memory
+  until a full collector pass walked it. smda's own measurement (78 Malpedia samples in one
+  process, Python 3.13): collector time 29.1 s to 17.2 s, peak RSS 783 MB to 667 MB. Nothing
+  MCRIT stores depends on the report, since `release()` only drops the report's references, so
+  nothing stored changes. A code path that read a report after storing it would now raise
+  `SmdaReportReleasedError` instead.
+
 ## [1.17.0] - 2026-12-07
 
 **Minor release: hardened imports and requests, a server that listens on loopback by default, and
