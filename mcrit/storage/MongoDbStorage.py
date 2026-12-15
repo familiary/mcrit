@@ -380,14 +380,12 @@ class MongoDbStorage(StorageInterface):
         self._getDb()["functions"].create_index("function_name")
         self._getDb()["functions"].create_index("_pichash")
         self._getDb()["functions"].create_index("_picblockhashes.hash")
-        # tags (#53): multikey, so that tags:x in a search is an index lookup. The functions index
-        # is sparse and function documents leave the field out while it is empty (see
-        # _encodeFunction), so it holds the tagged functions only instead of one entry per function
-        # of the corpus. Its first build on an existing corpus still reads every function once, but
-        # adds nothing, since no document carries the field yet.
+        # tags (#53): multikey, so that tags:x in a search is an index lookup. The one on functions
+        # is not built here: its first build reads every function document, which on a large corpus
+        # would hold up every server and worker start until it exists. rebuildFunctionTagIndex
+        # builds it, scheduled once after the upgrade; until then a tag search on functions scans.
         self._getDb()["families"].create_index("tags")
         self._getDb()["samples"].create_index("tags")
-        self._getDb()["functions"].create_index("tags", sparse=True)
         # Searches sorted by a field other than the id (fkie-cad/mcritweb#59): the search cursor sorts by that
         # field and breaks ties by the id, in the same direction, so one compound index per
         # sortable field serves both directions by being walked backwards. Without it the
@@ -1420,7 +1418,8 @@ class MongoDbStorage(StorageInterface):
     def getTagCounts(self, entity: str) -> Dict[str, int]:
         collection, _ = self._TAG_COLLECTIONS[checkTagEntity(entity)]
         # for functions the $exists filter is answered from the sparse tags index, which holds the
-        # tagged functions only, so the count does not read the whole collection
+        # tagged functions only, so once rebuildFunctionTagIndex built it the count does not read the
+        # whole collection
         pipeline = [
             {"$match": {"tags": {"$exists": True}}},
             {"$unwind": "$tags"},
@@ -3015,6 +3014,13 @@ class MongoDbStorage(StorageInterface):
         ]
         if operations:
             self._getDb()[self._FUNCTION_RANGE_COLLECTION].bulk_write(operations, ordered=False)
+
+    def rebuildFunctionTagIndex(self, progress_reporter=None) -> int:
+        # sparse, and function documents leave the field out while it is empty (see _encodeFunction),
+        # so it holds the tagged functions only, not one entry per function of the corpus. Building
+        # it reads every function once; once it exists, this returns at once
+        self._getDb()["functions"].create_index("tags", sparse=True)
+        return self._getDb()["functions"].count_documents({"tags": {"$exists": True}})
 
     def isFunctionRangeIndexComplete(self) -> bool:
         settings_document = self._getDb().settings.find_one({}, {self._FUNCTION_RANGE_SETTING: 1})

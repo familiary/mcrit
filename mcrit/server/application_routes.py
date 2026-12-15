@@ -236,6 +236,9 @@ def get_app():
     _app.add_route("/rebuild_picblockhash_index", status_resource, suffix="rebuild_picblockhash_index")  # get
     _app.add_route("/rebuild_function_range_index", status_resource, suffix="rebuild_function_range_index")  # get
     _app.add_route("/rebuild_band_df_index", status_resource, suffix="rebuild_band_df_index")  # get
+    # schedule a job that builds the functions' tags index (#53), once after upgrading: the first
+    # build reads every function, so it is not done at every server and worker start
+    _app.add_route("/rebuild_function_tag_index", status_resource, suffix="rebuild_function_tag_index")  # post
     # schedule a job that measures what STORAGE_BAND_DF_CUTOFF skips, from the (band_hash, df) index (#201)
     _app.add_route("/band_df_cutoff_coverage", status_resource, suffix="band_df_cutoff_coverage")  # get
     _app.add_route("/recalculate_pichashes", status_resource, suffix="recalculate_pichashes")  # get

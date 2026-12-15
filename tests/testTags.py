@@ -64,13 +64,15 @@ def load_report(path, family=None):
 
 class TagNormalisation(unittest.TestCase):
     def test_tags_are_stripped_lowercased_and_kept_once(self):
-        self.assertEqual(["packed", "source:vt", "has space"], normalizeTags([" Packed ", "SOURCE:VT", "packed", "has space"]))
+        self.assertEqual(["packed", "source:vt", "upx3.96"], normalizeTags([" Packed ", "SOURCE:VT", "packed", "UPX3.96"]))
         self.assertEqual([], normalizeTags([]))
 
     def test_the_rule(self):
-        for valid in ("a", "0day", "ns:value", "a.b-c_d e", "x" * 64, "UPPER"):
+        for valid in ("a", "0day", "ns:value", "a.b-c_d", "upx3.96", "x" * 64, "UPPER", " padded "):
             self.assertTrue(isValidTag(valid), valid)
-        for invalid in ("", "   ", "x" * 65, "$where", "-x", ".x", ":x", "a/b", "a\nb", "tagé", None, 5, ["a"]):
+        # no space inside a tag, as a search term ends at one, and no comma, which separates the
+        # tags a DELETE names
+        for invalid in ("", "   ", "x" * 65, "$where", "-x", ".x", ":x", "a/b", "a\nb", "tagé", "needs review", "a\tb", "a,b", None, 5, ["a"]):
             self.assertFalse(isValidTag(invalid), invalid)
 
     def test_invalid_input_is_refused_or_dropped(self):
@@ -296,7 +298,7 @@ class MemoryStorageTags(unittest.TestCase):
         first, second, third = self.function_ids[:3]
         self.storage.addTags("function", first, ["packed", "source:vt"])
         self.storage.addTags("function", second, ["packed"])
-        self.storage.addTags("function", third, ["unpacked"])
+        self.storage.addTags("function", third, ["unpacked", "needs-review"])
         all_functions = sorted(self.storage.getFunctionIdsBySampleId(self.sample.sample_id) + self.storage.getFunctionIdsBySampleId(self.other_sample.sample_id))
         # some element equals the value; "tag" is the same field, and the value is normalised like a tag
         self.assertEqual([first, second], self._search("function", "tags:packed"))
@@ -310,6 +312,8 @@ class MemoryStorageTags(unittest.TestCase):
         self.assertEqual([first, second, third], self._search("function", "tags:?pack"))
         self.assertEqual([first], self._search("function", "tag:?vt"))
         self.assertEqual([function_id for function_id in all_functions if function_id not in (first, second, third)], self._search("function", "tags:!?pack"))
+        # a tag with a separator in it is one search term
+        self.assertEqual([third], self._search("function", "tag:needs-review"))
         # combined with another field
         self.assertEqual([second], self._search("function", f"tag:packed function_id:{second}"))
         # a plain term does not search the tags: existing searches find what they found before
@@ -341,9 +345,13 @@ class MongoDbStorageTags(MemoryStorageTags):
         """which keeps them out of the sparse tags index"""
         db = self.storage._getDb()
         self.assertEqual(0, db.functions.count_documents({"tags": {"$exists": True}}))
-        self.assertTrue(db.functions.index_information()["tags_1"].get("sparse"))
+        # families and samples get theirs at startup; functions only from the maintenance job, since
+        # the first build reads every function document
         self.assertIn("tags_1", db.samples.index_information())
         self.assertIn("tags_1", db.families.index_information())
+        self.assertNotIn("tags_1", db.functions.index_information())
+        self.assertEqual(0, self.storage.rebuildFunctionTagIndex())
+        self.assertTrue(db.functions.index_information()["tags_1"].get("sparse"))
         self.storage.addTags("function", self.function_ids[0], ["a"])
         self.assertEqual(1, db.functions.count_documents({"tags": {"$exists": True}}))
         self.storage.removeTags("function", self.function_ids[0], ["a"])
@@ -518,7 +526,7 @@ class TagRoutes(unittest.TestCase):
             result = self.client.simulate_post(f"/{route}/{entity_id}/tags", json={"tags": ["Packed", "source:vt"]})
             self.assertEqual(falcon.HTTP_200, result.status, route)
             self.assertEqual({"entity": entity, "entity_id": entity_id, "tags": ["packed", "source:vt"]}, result.json["data"], route)
-            result = self.client.simulate_delete(f"/{route}/{entity_id}/tags", json={"tags": ["packed"]})
+            result = self.client.simulate_delete(f"/{route}/{entity_id}/tags", params={"tags": "Packed,unknown"})
             self.assertEqual(falcon.HTTP_200, result.status, route)
             self.assertEqual(["source:vt"], result.json["data"]["tags"], route)
             result = self.client.simulate_get("/tags", params={"entity": entity})
@@ -541,23 +549,43 @@ class TagRoutes(unittest.TestCase):
             ({"tags": []}, "at least one tag"),
             ({"tag": ["packed"]}, '{"tags": [...]}'),
             (["packed"], '{"tags": [...]}'),
+            ({"tags": ["needs review"]}, "invalid tag"),
+            ({"tags": ["a,b"]}, "invalid tag"),
         ):
-            for method in (self.client.simulate_post, self.client.simulate_delete):
-                result = method(path, json=body)
-                self.assertEqual(falcon.HTTP_400, result.status, body)
-                self.assertEqual("failed", result.json["status"], body)
-                self.assertIn(fragment, result.json["data"]["message"], body)
+            result = self.client.simulate_post(path, json=body)
+            self.assertEqual(falcon.HTTP_400, result.status, body)
+            self.assertEqual("failed", result.json["status"], body)
+            self.assertIn(fragment, result.json["data"]["message"], body)
         self.assertEqual(falcon.HTTP_400, self.client.simulate_post(path).status)
-        self.assertEqual([], self.index.getStorage().getSampleById(self.sample.sample_id).tags)
+        # DELETE names its tags in the query string, never in a body
+        self.index.getStorage().addTags("sample", self.sample.sample_id, ["packed"])
+        for query_string, fragment in (
+            ("", "?tags=a,b"),
+            ("tag=packed", "?tags=a,b"),
+            ("tags=", "at least one tag"),
+            ("tags=packed,,x", "invalid tag"),
+            ("tags=packed,$where", "invalid tag"),
+            ("tags=needs%20review", "invalid tag"),
+            ("tags=packed&tags=x", "tags"),
+        ):
+            result = self.client.simulate_delete(path, query_string=query_string)
+            self.assertEqual(falcon.HTTP_400, result.status, query_string)
+            self.assertIn(fragment, json.dumps(result.json), query_string)
+        result = self.client.simulate_delete(path, json={"tags": ["packed"]})
+        self.assertEqual(falcon.HTTP_400, result.status)
+        self.assertEqual(["packed"], self.index.getStorage().getSampleById(self.sample.sample_id).tags)
 
     def test_a_request_names_at_most_the_cap(self):
         path = f"/samples/{self.sample.sample_id}/tags"
         self.assertEqual(falcon.HTTP_200, self.client.simulate_post(path, json={"tags": [f"t{number}" for number in range(MAX_TAGS_PER_REQUEST)]}).status)
         # counted as sent, before any tag is normalised: 60,000 of them took ~30 s to refuse or store
         for tags in ([f"t{number}" for number in range(60000)], ["x"] * (MAX_TAGS_PER_REQUEST + 1), ["$bad"] * (MAX_TAGS_PER_REQUEST + 1)):
-            for method in (self.client.simulate_post, self.client.simulate_delete):
+            for method in (
+                lambda: self.client.simulate_post(path, json={"tags": tags}),
+                lambda: self.client.simulate_delete(path, params={"tags": ",".join(tags)}),
+            ):
                 started = time.monotonic()
-                result = method(path, json={"tags": tags})
+                result = method()
                 # milliseconds when counted first, ~30 s when normalised first: room for a slow runner
                 self.assertLess(time.monotonic() - started, 10.0)
                 self.assertEqual(falcon.HTTP_400, result.status)
@@ -576,24 +604,30 @@ class TagRoutes(unittest.TestCase):
         self.assertEqual(many_tags, self.index.getStorage().getFunctionById(self.function_id).tags)
         # re-adding a tag it carries is no change, removing one is always possible, an unknown id is 404
         self.assertEqual(falcon.HTTP_200, self.client.simulate_post(path, json={"tags": ["t0"]}).status)
-        self.assertEqual(falcon.HTTP_200, self.client.simulate_delete(path, json={"tags": ["t0"]}).status)
+        self.assertEqual(falcon.HTTP_200, self.client.simulate_delete(path, params={"tags": "t0"}).status)
         self.assertEqual(falcon.HTTP_404, self.client.simulate_post("/functions/4242/tags", json={"tags": ["one-more"]}).status)
 
-    def test_the_log_names_the_number_of_tags_not_the_tags(self):
-        """the success message lands in the logs collection, for every request"""
-        with patch("mcrit.server.TagResource.db_log_msg") as log:
-            self.client.simulate_post(f"/samples/{self.sample.sample_id}/tags", json={"tags": ["packed", "secret-operation"]})
-            self.client.simulate_delete(f"/samples/{self.sample.sample_id}/tags", json={"tags": ["packed"]})
-        messages = [call.args[2] for call in log.call_args_list]
-        self.assertEqual(2, len(messages))
-        self.assertIn("+2 tags", messages[0])
-        self.assertIn("-1 tags", messages[1])
-        self.assertFalse(any("packed" in message or "secret-operation" in message for message in messages), messages)
+    def test_the_event_log_says_who_added_or_removed_which_tags(self):
+        """the audit trail: the tags themselves, normalised, and the user who sent the request"""
+        headers = {"username": "alice"}
+        with patch.object(self.index.getStorage(), "dbLogEvent") as log_event:
+            self.client.simulate_post(f"/samples/{self.sample.sample_id}/tags", json={"tags": ["Packed", "source:vt"]}, headers=headers)
+            self.client.simulate_delete(f"/samples/{self.sample.sample_id}/tags", params={"tags": "packed"}, headers=headers)
+        self.assertEqual(
+            [
+                (f"TagResource.on_post - success - sample {self.sample.sample_id} added tags: packed, source:vt.", "alice"),
+                (f"TagResource.on_delete - success - sample {self.sample.sample_id} removed tags: packed.", "alice"),
+            ],
+            [(call.args[0], call.kwargs["username"]) for call in log_event.call_args_list],
+        )
 
     def test_unknown_ids_answer_404(self):
         for route, entity in (("families", "family"), ("samples", "sample"), ("functions", "function")):
-            for method in (self.client.simulate_post, self.client.simulate_delete):
-                result = method(f"/{route}/4242/tags", json={"tags": ["x"]})
+            for method in (
+                lambda path: self.client.simulate_post(path, json={"tags": ["x"]}),
+                lambda path: self.client.simulate_delete(path, params={"tags": "x"}),
+            ):
+                result = method(f"/{route}/4242/tags")
                 self.assertEqual(falcon.HTTP_404, result.status, route)
                 # MCRIT's own answer, not the router's for a path it does not know
                 self.assertEqual({"status": "failed", "data": {"message": f"We don't have a {entity} with that id."}}, result.json, route)
@@ -603,6 +637,19 @@ class TagRoutes(unittest.TestCase):
         result = self.client.simulate_post(f"/samples/{query_sample.sample_id}/tags", json={"tags": ["x"]})
         self.assertEqual(falcon.HTTP_404, result.status)
         self.assertEqual("We don't have a sample with that id.", result.json["data"]["message"])
+
+    def test_the_function_tag_index_is_a_maintenance_job(self):
+        """not built at startup (it reads every function), but scheduled by POST once after upgrading"""
+        with patch.object(self.index, "rebuildFunctionTagIndex", return_value="0123456789abcdef01234567") as schedule:
+            result = self.client.simulate_post("/rebuild_function_tag_index")
+        self.assertEqual(falcon.HTTP_200, result.status)
+        self.assertEqual("0123456789abcdef01234567", result.json["data"])
+        schedule.assert_called_once_with(force_recalculation=True)
+        # a GET schedules nothing, so a link or an <img> on another page cannot start it
+        self.assertEqual(falcon.HTTP_405, self.client.simulate_get("/rebuild_function_tag_index").status)
+        # the memory storage has nothing to build and answers the number of tagged functions
+        self.index.getStorage().addTags("function", self.function_id, ["packed"])
+        self.assertEqual(1, self.index.getStorage().rebuildFunctionTagIndex())
 
     def test_the_listing_needs_a_valid_entity(self):
         for params in ({}, {"entity": "report"}, {"entity": "families"}):
@@ -628,7 +675,16 @@ class TagClient(unittest.TestCase):
             # a single string is one tag
             self.assertEqual([], client.removeTags("family", 2, "a"))
         self.assertEqual("http://mcrit.test/families/2/tags", delete.call_args.args[0])
-        self.assertEqual({"tags": ["a"]}, delete.call_args.kwargs["json"])
+        self.assertEqual({"tags": "a"}, delete.call_args.kwargs["params"])
+        self.assertNotIn("json", delete.call_args.kwargs)
+        with patch("mcrit.client.McritClient.requests.Session.delete", return_value=self._answer({"entity": "family", "entity_id": 2, "tags": []})) as delete:
+            client.removeTags("family", 2, ["a", "b"])
+        self.assertEqual({"tags": "a,b"}, delete.call_args.kwargs["params"])
+        # a comma would split a tag into others in the query string: refused before sending
+        with patch.object(client, "_session") as session:
+            with self.assertRaises(ValueError):
+                client.removeTags("family", 2, ["a,b"])
+        self.assertEqual([], session.method_calls)
         with patch("mcrit.client.McritClient.requests.Session.post", return_value=self._answer({"entity": "function", "entity_id": 9, "tags": ["c"]})) as post:
             client.addTags("function", 9, ("c",))
         self.assertEqual("http://mcrit.test/functions/9/tags", post.call_args.args[0])
@@ -642,6 +698,11 @@ class TagClient(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     call()
         self.assertEqual([], session.method_calls)
+
+    def test_rebuild_function_tag_index(self):
+        with patch("mcrit.client.McritClient.requests.Session.post", return_value=self._answer("0123456789abcdef01234567")) as post:
+            self.assertEqual("0123456789abcdef01234567", McritClient("http://mcrit.test").rebuildFunctionTagIndex())
+        self.assertEqual("http://mcrit.test/rebuild_function_tag_index", post.call_args.args[0])
 
     def test_error_modes(self):
         # default: a failure answers None

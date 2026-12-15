@@ -1374,6 +1374,10 @@ class MemoryStorage(StorageInterface):
         # backends stay interchangeable for callers that offer the rebuild unconditionally.
         return 0
 
+    def rebuildFunctionTagIndex(self, progress_reporter=None) -> int:
+        # nothing to index in memory; answers what MongoDbStorage does, the tagged functions
+        return sum(1 for function_entry in self._functions.values() if function_entry.tags)
+
     def rebuildFunctionRangeIndex(self, progress_reporter=None) -> int:
         # MemoryStorage already holds every FunctionEntry, so a function's sample is one dict
         # lookup away and there is nothing to index. Reported complete so the two-stage path is

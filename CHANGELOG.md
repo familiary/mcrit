@@ -18,17 +18,20 @@ reasoning is still at hand, rather than reconstructing it from the commit log at
 ### Added
 
 - **Families, samples and functions carry `tags`**, free labels such as `packed`, `reviewed` or
-  the namespaced `source:vt`. `POST /{families|samples|functions}/{id}/tags` adds and `DELETE` on
-  the same path removes the tags named in a JSON body `{"tags": [...]}`; both answer the entity's
+  the namespaced `source:vt`. `POST /{families|samples|functions}/{id}/tags` adds the tags of a
+  JSON body `{"tags": [...]}`, and `DELETE` on the same path removes those named in `?tags=a,b`,
+  as the other deletes take their options from the query string; both answer the entity's
   resulting tags, 404 for an unknown id (query samples and functions carry no tags) and 400 for
   a malformed body or an invalid tag, without writing any of the list. There is deliberately no
   replace-all, so two analysts tagging the same entity at once cannot erase each other's tags,
   and no per-tag author. `GET /tags?entity=family|sample|function` answers the distinct tags with
   how many entities carry each. `McritClient.addTags(entity, entity_id, tags)`,
   `removeTags(...)` and `getTags(entity)` wrap them, and refuse an unknown entity before sending.
-  - A tag is stripped and lower-cased, then has to be 1-64 letters, digits, spaces, dots, colons,
-    underscores or dashes starting with a letter or digit - so `$where` or an empty tag is
-    refused rather than stored.
+  - A tag is stripped and lower-cased, then has to be 1-64 letters, digits, dots, colons,
+    underscores or dashes starting with a letter or digit (`^[a-z0-9][a-z0-9._:-]{0,63}$`), such
+    as `source:vt` or `upx3.96` - so `$where` or an empty tag is refused rather than stored. No
+    spaces, so `tag:needs-review` is one search term, and no commas, which separate the tags of
+    a `DELETE`.
   - One request names at most 100 tags, counted as sent and before any is looked at, and an
     entity carries at most 256; both answer 400 naming the cap, and an add past the entity cap
     adds none of its tags. MongoDB checks the entity cap in the write that adds the tags (a
@@ -37,7 +40,8 @@ reasoning is still at hand, rather than reconstructing it from the commit log at
     not refused. The caps are `MAX_TAGS_PER_REQUEST` and `MAX_TAGS_PER_ENTITY` in
     `mcrit.libs.tags`. Without them one POST of 60,000 tags took ~30 s, since the list was
     deduplicated in quadratic time, and grew the document towards MongoDB's 16 MB limit; the
-    deduplication is linear now, and the request log names the number of tags, not the tags.
+    deduplication is linear now. The event log records which tags a request added or removed,
+    and the user who sent it.
   - `GET /tags` is not paginated: the answer holds one entry per distinct tag, so it grows with
     the tag vocabulary (at most 64 characters a tag), not with the number of tagged entities,
     and every page would have to count all tagged entities again. The entities carrying one tag
@@ -68,10 +72,12 @@ reasoning is still at hand, rather than reconstructing it from the commit log at
     (~12 bytes each). Read it with a default, as `FunctionEntry.fromDict` does. Families and
     samples always carry the key.
   - **Stored data**: entities stored before read as untagged, so there is no migration. MongoDB
-    gets a `tags` index on `families`, `samples` and `functions`, built by the first start after
-    the upgrade, which waits for it. The one on `functions` is sparse and function documents leave
-    the field out while it is empty, so the index holds the tagged functions only; its first build
-    on an existing corpus still reads every function document once, but adds no entries.
+    gets a `tags` index on `families` and `samples`, built by the first start after the upgrade.
+    **Upgrading:** the one on `functions` is built by a job instead, since its first build reads
+    every function document and would hold up every server and worker start until it exists: run
+    `POST /rebuild_function_tag_index` (`McritClient.rebuildFunctionTagIndex()`) once after
+    upgrading. Until then a tag search on functions scans them. The index is sparse and function
+    documents leave the field out while it is empty, so it holds the tagged functions only.
     `tags:!=x` has to look at every entity on either backend, as a negated condition on any field
     does ([#53]).
 
@@ -83,6 +89,7 @@ reasoning is still at hand, rather than reconstructing it from the commit log at
   every family rather than those without it. A condition now holds when some element satisfies
   it, and a negated one when none does, for every list field; a test on `actors` runs against
   both backends ([#53]).
+
 ## [1.17.0] - 2026-12-07
 
 **Minor release: hardened imports and requests, a server that listens on loopback by default, and

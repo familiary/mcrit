@@ -790,6 +790,7 @@ class MinHashIndex(QueueRemoteCaller(Worker)):
     def recomputeFamilyStats(self):
     def deleteOrphanedQueueFiles(self, dry_run=False):
     def deleteOrphanedSampleBinaries(self, dry_run=False):
+    def rebuildFunctionTagIndex(self):
     def recalculatePicHashes(self):
     def recalculateMinHashes(self):
     def repairMinHashes(self):

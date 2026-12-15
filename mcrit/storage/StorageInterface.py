@@ -1112,6 +1112,17 @@ class StorageInterface:
         """
         raise NotImplementedError
 
+    def rebuildFunctionTagIndex(self, progress_reporter=None) -> int:
+        """Build the index of function tags (#53), if it is missing; tag searches on functions scan
+        every function without it. Not built at startup, since its first build reads every function
+
+        Args:
+            progress_reporter: optional callable invoked with progress updates
+        Returns:
+            the number of tagged functions
+        """
+        raise NotImplementedError
+
     def rebuildFunctionRangeIndex(self, progress_reporter=None) -> int:
         """Rebuild the index mapping function ids back to the sample that holds them.
 

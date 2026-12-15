@@ -8,13 +8,14 @@ from mcrit.server.utils import db_log_msg, jsonify, timing
 class TagResource:
     """Tags on families, samples and functions (#53).
 
-    One instance per entity serves ``POST`` (add) and ``DELETE`` (remove) on
-    ``/{families|samples|functions}/{id}/tags``, with a JSON body ``{"tags": [...]}``. Both are
-    synchronous, answer 200 with the entity's resulting tags, 400 for a malformed body, an
-    invalid tag, more than MAX_TAGS_PER_REQUEST tags or an add that would take the entity past
-    MAX_TAGS_PER_ENTITY - without touching the entity - and 404 for an unknown id. There is
-    deliberately no replace-all: two analysts tagging the same entity at once cannot erase each
-    other's tags.
+    One instance per entity serves ``POST`` (add, with a JSON body ``{"tags": [...]}``) and
+    ``DELETE`` (remove, with ``?tags=a,b``: options of a DELETE are query parameters across the API,
+    never a body) on ``/{families|samples|functions}/{id}/tags``. Both are synchronous, answer 200
+    with the entity's resulting tags, 400 for a malformed body, an invalid tag, more than
+    MAX_TAGS_PER_REQUEST tags or an add that would take the entity past MAX_TAGS_PER_ENTITY -
+    without touching the entity - and 404 for an unknown id. There is deliberately no replace-all:
+    two analysts tagging the same entity at once cannot erase each other's tags. The log records who
+    added or removed which tags.
 
     The instance without an entity serves ``GET /tags?entity=family|sample|function``, the
     distinct tags of that entity with the number of entities carrying each. The answer holds one
@@ -38,11 +39,20 @@ class TagResource:
         responder = "on_post" if is_adding else "on_delete"
         # the route names its id after the entity, as the other routes on the same path do
         entity_id = route_params[f"{self.entity}_id"]
-        if not req.content_length or not isinstance(req.media, dict) or "tags" not in req.media:
-            return self._fail(req, resp, falcon.HTTP_400, 'Expected a JSON body {"tags": [...]}.', f"{responder} - failed - no tags in body.")
+        if is_adding:
+            if not req.content_length or not isinstance(req.media, dict) or "tags" not in req.media:
+                return self._fail(req, resp, falcon.HTTP_400, 'Expected a JSON body {"tags": [...]}.', f"{responder} - failed - no tags in body.")
+            requested_tags = req.media["tags"]
+        else:
+            # a tag holds no comma, so the comma separates them; repeating the parameter is refused
+            # by RepeatedParameterMiddleware
+            tags_param = req.params.get("tags")
+            if not isinstance(tags_param, str):
+                return self._fail(req, resp, falcon.HTTP_400, "Expected the tags to remove as ?tags=a,b.", f"{responder} - failed - no tags in query.")
+            requested_tags = tags_param.split(",") if tags_param else []
         try:
             # counted before any tag is normalised
-            tags = normalizeTags(req.media["tags"], limit=MAX_TAGS_PER_REQUEST)
+            tags = normalizeTags(requested_tags, limit=MAX_TAGS_PER_REQUEST)
         except ValueError as invalid_tags:
             return self._fail(req, resp, falcon.HTTP_400, str(invalid_tags), f"{responder} - failed - invalid tags.")
         if not tags:
@@ -58,16 +68,17 @@ class TagResource:
             return self._fail(req, resp, falcon.HTTP_404, f"We don't have a {self.entity} with that id.", f"{responder} - failed - {self.entity} {entity_id} unknown.")
         resp.status = falcon.HTTP_200
         resp.data = jsonify({"status": "successful", "data": {"entity": self.entity, "entity_id": entity_id, "tags": resulting_tags}})
-        db_log_msg(self.index, req, f"TagResource.{responder} - success - {self.entity} {entity_id} {'+' if is_adding else '-'}{len(tags)} tags.")
+        # the tags themselves, at most MAX_TAGS_PER_REQUEST of 64 characters; db_log_msg adds the user
+        db_log_msg(self.index, req, f"TagResource.{responder} - success - {self.entity} {entity_id} {'added' if is_adding else 'removed'} tags: {', '.join(tags)}.")
 
     @timing
     def on_post(self, req, resp, **route_params):
-        """Add tags to the entity; tags it already carries are kept once."""
+        """Add the tags of a JSON body ``{"tags": [...]}`` to the entity; tags it already carries are kept once."""
         self._change_tags(req, resp, route_params, is_adding=True)
 
     @timing
     def on_delete(self, req, resp, **route_params):
-        """Remove tags from the entity; tags it does not carry are ignored."""
+        """Remove the tags named in ``?tags=`` (comma-separated) from the entity; tags it does not carry are ignored."""
         self._change_tags(req, resp, route_params, is_adding=False)
 
     @timing

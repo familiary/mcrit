@@ -21,10 +21,12 @@ from typing import Any, Dict, List, Optional
 
 # the entities that carry tags, as the REST API and McritClient name them
 TAG_ENTITIES = ("family", "sample", "function")
-# a letter or digit first, so a tag can neither start an operator ("$", "-") nor be blank;
-# the colon allows namespaced tags such as "source:vt"
-TAG_PATTERN = re.compile(r"^[a-z0-9][a-z0-9 ._:\-]{0,63}$")
-TAG_RULE = "a tag is 1-64 letters, digits, spaces, dots, colons, underscores or dashes, starting with a letter or digit, and is stored lower-cased"
+# a letter or digit first, so a tag can neither start an operator ("$", "-") nor be blank; the
+# colon allows namespaced tags such as "source:vt", the dot versions such as "upx3.96". No spaces
+# and no commas: a search term ends at a space (tag:needs review would search "needs" and
+# "review"), and DELETE names its tags comma-separated in the query string
+TAG_PATTERN = re.compile(r"^[a-z0-9][a-z0-9._:\-]{0,63}$")
+TAG_RULE = "a tag is 1-64 letters, digits, dots, colons, underscores or dashes, starting with a letter or digit, and is stored lower-cased"
 # see the module docstring
 MAX_TAGS_PER_REQUEST = 100
 MAX_TAGS_PER_ENTITY = 256

@@ -379,6 +379,13 @@ class McritClient:
             return self._passthrough(response)
         return self._handle(response)
 
+    def rebuildFunctionTagIndex(self) -> Optional[str]:
+        """POST /rebuild_function_tag_index: schedule a job that builds the index of function tags if it is missing (#53); run once after upgrading. Answers the job id."""
+        response = self._session.post(f"{self.mcrit_server}/rebuild_function_tag_index", headers=self.headers, timeout=self.timeout)
+        if self.raw:
+            return self._passthrough(response)
+        return self._handle(response)
+
     def deleteOrphanedQueueFiles(self, dry_run: bool = False) -> Optional[str]:
         """POST /delete_orphaned_queue_files: schedule a job that deletes the GridFS files and chunks no job refers to any more (#80); with ``dry_run`` it only counts them. Answers the job id."""
         response = self._session.post(
@@ -775,8 +782,13 @@ class McritClient:
         Remove <tags> from the family, sample or function (<entity>) <entity_id>; tags it does not carry are ignored (#53)
         Answers the entity's tags after the change
         """
-        body = self._tagsBody(entity, tags)
-        response = self._session.delete(f"{self.mcrit_server}/{self._TAG_ROUTES[entity]}/{int(entity_id)}/tags", json=body, headers=self.headers, timeout=self.timeout)
+        tags = self._tagsBody(entity, tags)["tags"]
+        # sent comma-separated in the query string; a comma inside a tag would split it into others
+        if any(not isinstance(tag, str) or "," in tag for tag in tags):
+            raise ValueError("a tag is a string and holds no comma.")
+        response = self._session.delete(
+            f"{self.mcrit_server}/{self._TAG_ROUTES[entity]}/{int(entity_id)}/tags", params={"tags": ",".join(tags)}, headers=self.headers, timeout=self.timeout
+        )
         if self.raw:
             return self._passthrough(response)
         data = self._handle(response)
