@@ -75,6 +75,90 @@ reasoning is still at hand, rather than reconstructing it from the commit log at
   0x1000000 and 0x10000000 higher, an icedid dump kept all 170 of its PicHashes at the same relative
   offsets, a conti dump 246 of 250.
 
+## [1.18.0] - 2026-12-16
+
+**Minor release: a new stored data shape for pichashes and minhashes, and nothing else besides a queue
+fix the migrations depend on.** Matching results are unchanged. The release reads the old shape, so
+code and migrations can be deployed separately, but going back to 1.17.0 after migrating takes the
+reverse migrations or a snapshot: see [docs/migration-v1.18.0.md](https://github.com/familiary/mcrit/blob/v1.18.0/docs/migration-v1.18.0.md).
+
+- **Pichashes are stored zero-padded** (#181): `migrate_pichash_padding --mode pad` needs the server
+  and workers stopped (about 30 minutes on 11.76M functions), and afterwards the backend answers range
+  conditions and sorting on `pichash`.
+- **Minhashes are stored as BSON binary** (#256): `migrate_minhash_binary --mode binary` runs with the
+  server up (about 18 minutes on the same corpus).
+- **Jobs charged below zero attempts count as failed** (#334), so a stale job no longer blocks the
+  migrations' idle-queue check.
+
+### Changed
+
+- **Pichashes and picblockhashes are stored zero-padded to 16 hex digits (#145, #181)**, so that
+  their string order is their numeric order: the MongoDB backend now answers range conditions on
+  `pichash`, and sorts and pages function searches by it through a new (`_pichash`,
+  `function_id`) index. A new instance is padded from the start. An existing one keeps its
+  variable-width values, and keeps refusing range and sort, until
+  `python -m mcrit.migrations.migrate_pichash_padding --mode pad` has rewritten them and set the
+  `pichash_padded` settings flag, which `/status` reports. `--mode verify` checks the stored
+  widths against the flag both ways, so after `--mode unpad`, the rollback, it names padded values
+  with a leading zero, which the previous release misses.
+  - **Upgrading:** stop the server and workers for `pad` or `unpad` and restart them afterwards.
+    Both refuse to start while the queue collection in the migrated database holds queued or
+    in-progress jobs, unless `--force` is given. A server left running answers a lookup of a value
+    with a leading zero incompletely while the walk rewrites it. On a copy of a production corpus
+    (8,699 samples, 11.76M functions) the first start of this release built the new index in 79 s,
+    and every server and worker start waits for it; `pad` rewrote 2.47M functions, and the functions
+    indexes grew by about 350 MB. After the walk, `pad` reads the collection once more in
+    `function_id` order for values written behind it (`--no-sweep` skips that) and ends with
+    `verify`, one aggregation per collection (`--no-verify` skips it).
+  - The migration drops the two indexes keyed on the stored spelling, `pichash_counts` and the
+    inverted `picblockhashes` index, and marks them incomplete. Until `rebuildPicHashCountIndex()`
+    and `rebuildPicBlockHashIndex()` (`GET /rebuild_picblockhash_index`) have run, both readers
+    use the functions collection, with the same results: on that copy a unique-blocks request took
+    205 s instead of 0.6 s until `rebuildPicBlockHashIndex` had run, which took 5.3 minutes.
+  - Unique-block results and the YARA rules built from them name blocks by the stored hex, so on a
+    padded instance those names are 16 digits wide, and a substring search on `pichash` matches
+    the padded spelling, on both backends: `pichash:?0x4d2` no longer finds `0x00000000000004d2`.
+  - Values outside 0..2^64-1 that an older release stored unchecked (-5 as `"-0x5"`) are left as
+    they are by `pad` and `unpad`, and `verify` reports them until their sample is deleted.
+- **Minhashes are stored as BSON binary instead of hex text**, half the bytes per signature. On
+  a 7,244-sample corpus with 64.8% of its functions hashed, that is 5.7% of `functions`
+  uncompressed, 342 MiB of its 6,018 MiB, and an estimated 12.9% on disk after snappy, about
+  299 MiB of its 2,318 MiB. Minhashes stored as hex before are still read, so nothing has to be
+  migrated. `python -m mcrit.migrations.migrate_minhash_binary --mode binary` converts
+  them, and `--mode count` says how many are left. It connects the way MCRIT does, with the
+  credentials and flags MCRIT is configured with (`STORAGE_MONGODB_USERNAME`, `_PASSWORD`,
+  `_FLAGS`); `--uri` takes a complete MongoDB URI instead, and the database is then `--db`, else
+  the one the URI names, else the configured one. It logs progress every 10 batches (of 2,000
+  minhashes by default) and one summary line per collection. MongoDB reuses the space this frees,
+  and only `compact` returns it to the filesystem. Exports and the REST API still carry hex.
+
+  NOTE that this changes the stored data shape. An MCRIT from before this release fails on a
+  binary minhash (`bytes.fromhex` refuses `bytes`), so upgrade the server and every worker
+  together, and run `--mode revert` with them stopped before going back to an older release.
+  `--mode revert` refuses to start while the job queue holds queued or in-progress jobs, unless
+  `--force` is given; an idle server holds none, so the check does not replace stopping it.
+  Scripts that read `functions.minhash` directly get `bytes` for functions hashed after the
+  upgrade, hex for those hashed before it until the migration runs, and `""` for functions not
+  hashed yet.
+
+### Fixed
+
+- **A job could be charged to `attempts_left` -1 and then counted as queued forever**
+  (#334). Before 1.16.0 a failure under `mcrit spawningworker` was charged twice, by
+  the job process and by the spawning worker, and a job process that reads its job only after it was
+  reclaimed from a spawning worker taken for dead errors it as unlocked; on a job with one attempt
+  left either took it to -1. The `queued` state query (`attempts_left` not 0) then kept such a job
+  queued for good, the `failed` one (exactly 0) never matched it, no worker took it, and
+  `Job.is_failed` said no, so `awaitResult` and a client awaiting the job polled forever. Every path
+  that releases a job and charges the lost attempt (`Job.error`, `Job.release`, the reclaim of a
+  dead worker's jobs, `release_all_jobs`, `repair`) now stops at 0, in the same write, and a job at
+  0 or below is failed everywhere: the state queries behind `GET /jobs`, the queue counters and
+  `is_failed` of both queues. Jobs already stored at -1 list and count as failed without a
+  migration; the cached counters move them on the next `GET /jobs/stats?with_refresh=true`. The
+  release is now an update pipeline, which needs MongoDB 4.2 or newer. Not fixed here: a job process
+  in that race still runs the job it no longer holds, and charges it a second attempt when it had
+  more than one left.
+
 ## [1.17.0] - 2026-12-07
 
 **Minor release: hardened imports and requests, a server that listens on loopback by default, and
@@ -2330,7 +2414,16 @@ date, the version, and what changed.
  * 2022-01-19  v0.8.0: Migrated the client and the examples into the primary MCRIT repository.
  * 2021-12-16  v0.7.0: Initial private release.
 
-[Unreleased]: https://github.com/danielplohmann/mcrit/compare/v1.9.0...HEAD
+[Unreleased]: https://github.com/familiary/mcrit/compare/v1.18.0...HEAD
+[1.18.0]: https://github.com/familiary/mcrit/compare/v1.17.0...v1.18.0
+[1.17.0]: https://github.com/familiary/mcrit/compare/v1.16.0...v1.17.0
+[1.16.0]: https://github.com/familiary/mcrit/compare/v1.15.0...v1.16.0
+[1.15.0]: https://github.com/familiary/mcrit/compare/v1.14.0...v1.15.0
+[1.14.0]: https://github.com/familiary/mcrit/compare/v1.13.0...v1.14.0
+[1.13.0]: https://github.com/familiary/mcrit/compare/v1.12.0...v1.13.0
+[1.12.0]: https://github.com/familiary/mcrit/compare/v1.11.0...v1.12.0
+[1.11.0]: https://github.com/familiary/mcrit/compare/v1.10.0...v1.11.0
+[1.10.0]: https://github.com/familiary/mcrit/compare/v1.9.0...v1.10.0
 [1.9.0]: https://github.com/danielplohmann/mcrit/compare/v1.8.1...v1.9.0
 [#44]: https://github.com/danielplohmann/mcrit/issues/44
 [#142]: https://github.com/danielplohmann/mcrit/issues/142

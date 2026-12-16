@@ -60,6 +60,18 @@ def _utcNow() -> datetime:
     return datetime.now(UTC).replace(tzinfo=None)
 
 
+def _unlockSpendingAnAttempt(**fields) -> List[Dict[str, Any]]:
+    """The update that unlocks a job and charges it the attempt it lost, never below 0.
+
+    A job already out of attempts stays at 0 rather than going negative, which made it count as
+    queued forever (familiary/mcrit#181). An update pipeline, so that the charge and the unlock stay
+    one write; the other fields are set as literals."""
+    values = {"locked_by": None, "locked_at": None, **fields}
+    stage: Dict[str, Any] = {key: {"$literal": value} for key, value in values.items()}
+    stage["attempts_left"] = {"$max": [0, {"$subtract": ["$attempts_left", 1]}]}
+    return [{"$set": stage}]
+
+
 def _heartbeatFields(consumer_id: str) -> Dict[str, datetime]:
     # heartbeats_utc is what liveness is judged by; heartbeats keeps the local time that workers of
     # older releases write and read, so a queue shared during a rolling upgrade judges both alike
@@ -174,8 +186,9 @@ class MongoQueue:
         # started_at and not finished_at or terminated -> in_progress
         if doc["started_at"] and doc["locked_by"] and not (doc["finished_at"] or doc["terminated"]):
             return "in_progress"
-        # attempts_left == 0 and not finished_at and not terminated -> failed
-        elif doc["attempts_left"] == 0 and not doc["finished_at"] and not doc["terminated"]:
+        # attempts_left <= 0 and not finished_at and not terminated -> failed; below 0 only on
+        # jobs a release charged once too often before it stopped at 0 (familiary/mcrit#181)
+        elif doc["attempts_left"] <= 0 and not doc["finished_at"] and not doc["terminated"]:
             return "failed"
         # not finished_at, not locked_by -> queued
         elif not doc["finished_at"] and not doc["locked_by"] and not doc["terminated"]:
@@ -384,7 +397,7 @@ class MongoQueue:
             # timedelta()'s first positional argument is DAYS: the timeout, which is
             # seconds everywhere else (QUEUE_TIMEOUT, default 300), has to be named
             filter={"locked_by": {"$ne": None}, "locked_at": {"$lt": datetime.now() - timedelta(seconds=self.timeout)}},
-            update={"$set": {"locked_by": None, "locked_at": None}, "$inc": {"attempts_left": -1}},
+            update=_unlockSpendingAnAttempt(),
         )
 
     def drop_max_attempts(self):
@@ -510,8 +523,8 @@ class MongoQueue:
     # excludes what an earlier branch would have claimed, so a document lands in exactly one.
     _STATE_QUERIES = {
         "in_progress": {"started_at": {"$ne": None}, "locked_by": {"$ne": None}, "finished_at": None, "terminated": False},
-        "failed": {"attempts_left": 0, "finished_at": None, "terminated": False, "$or": [{"started_at": None}, {"locked_by": None}]},
-        "queued": {"attempts_left": {"$ne": 0}, "finished_at": None, "locked_by": None, "terminated": False},
+        "failed": {"attempts_left": {"$lte": 0}, "finished_at": None, "terminated": False, "$or": [{"started_at": None}, {"locked_by": None}]},
+        "queued": {"attempts_left": {"$gt": 0}, "finished_at": None, "locked_by": None, "terminated": False},
         "finished": {"finished_at": {"$ne": None}, "terminated": False},
         "terminated": {"terminated": True},
     }
@@ -926,7 +939,7 @@ class MongoQueue:
         for job_id in [job["_id"] for job in self._getCollection().find(stranded, {"_id": 1})]:
             job = self._getCollection().find_one_and_update(
                 {"_id": job_id, **stranded},
-                {"$set": {"locked_by": None, "locked_at": None}, "$inc": {"attempts_left": -1}},
+                _unlockSpendingAnAttempt(),
                 return_document=ReturnDocument.AFTER,
             )
             if job is None:
@@ -1014,7 +1027,7 @@ class Job:
 
     @property
     def is_failed(self):
-        return self._data["attempts_left"] == 0
+        return self._data["attempts_left"] <= 0
 
     @property
     def locked_by(self):
@@ -1120,7 +1133,7 @@ class Job:
         """note an error processing a job, and return it to the queue."""
         job = self._queue.collection.find_one_and_update(
             filter=self._held(),
-            update={"$set": {"locked_by": None, "locked_at": None, "last_error": message}, "$inc": {"attempts_left": -1}},
+            update=_unlockSpendingAnAttempt(last_error=message),
             return_document=ReturnDocument.AFTER,
         )
         if not job:
@@ -1152,9 +1165,7 @@ class Job:
 
     def release(self):
         """put the job back into_queue."""
-        job = self._queue.collection.find_one_and_update(
-            filter=self._held(), update={"$set": {"locked_by": None, "locked_at": None}, "$inc": {"attempts_left": -1}}, return_document=ReturnDocument.AFTER
-        )
+        job = self._queue.collection.find_one_and_update(filter=self._held(), update=_unlockSpendingAnAttempt(), return_document=ReturnDocument.AFTER)
         if not job:
             return
         updates = [(self.method, "in_progress", -1), (self.method, "queued", 1)]
