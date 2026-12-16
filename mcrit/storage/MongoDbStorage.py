@@ -5263,7 +5263,7 @@ class MongoDbStorage(StorageInterface):
         function_documents: List[Dict] = []
         tree_without_other_labels = _foldOtherLabels(full_tree)
         if tree_without_other_labels is not False:
-            conditions = [] if tree_without_other_labels is True else [MongoSearchTranspiler(known_values).visit(tree_without_other_labels)]
+            conditions = [] if tree_without_other_labels is True else [MongoSearchTranspiler(known_values, pichash_padded=self.isPichashPadded()).visit(tree_without_other_labels)]
             conditions += [not_apart] if not_apart else []
             query = conditions[0] if len(conditions) == 1 else {"$and": conditions} if conditions else {}
             function_documents.extend(self._getDb().functions.find(query, self._FUNCTION_SEARCH_PROJECTION, sort=sort_list, limit=max_num_results, max_time_ms=max_time_ms))
@@ -5273,7 +5273,7 @@ class MongoDbStorage(StorageInterface):
             # of every name a common term matches, thousands the query would carry for nothing; the
             # other labels are matched among the ones found to match.
             other_labels_listed = known_values.get(OTHER_LABELS_FIELD) if matching_other_labels is None else matching_other_labels
-            transpiler = MongoSearchTranspiler({} if other_labels_listed is None else {OTHER_LABELS_FIELD: other_labels_listed})
+            transpiler = MongoSearchTranspiler({} if other_labels_listed is None else {OTHER_LABELS_FIELD: other_labels_listed}, pichash_padded=self.isPichashPadded())
             query = {"$and": [transpiler.visit(full_tree), {OTHER_LABELS_FIELD: apart}]}
             # only their sort keys at first: a function document is large (100 of them take 2.6 ms
             # to fetch), and the merge keeps few of them as a rule
