@@ -255,7 +255,7 @@ class MongoQueueTest(TestCase):
 
         now = datetime.now()
         documents = []
-        for started_at, locked_by, finished_at, terminated, attempts_left in product((None, now), (None, "worker"), (None, now), (False, True), (0, 1)):
+        for started_at, locked_by, finished_at, terminated, attempts_left in product((None, now), (None, "worker"), (None, now), (False, True), (-1, 0, 1)):
             document = dict(self.queue._default_insert)
             document.update(
                 {
@@ -270,7 +270,7 @@ class MongoQueueTest(TestCase):
             )
             documents.append(document)
         self.queue._getCollection().insert_many(documents)
-        self.assertEqual(32, self.queue.get_job_count())
+        self.assertEqual(48, self.queue.get_job_count())
         # a document no branch claims (e.g. locked but never started) is "unknown" in Python
         # and is selected by no state query either
         unknown = {doc["_id"] for doc in documents if self.queue._identifyJobState(doc) == "unknown"}
@@ -282,8 +282,53 @@ class MongoQueueTest(TestCase):
             self.assertEqual(len(expected), self.queue.get_job_count(state=state), state)
             self.assertTrue(seen.isdisjoint(selected), state)
             seen |= selected
-        self.assertEqual(32 - len(unknown), len(seen))
+        self.assertEqual(48 - len(unknown), len(seen))
         self.assertTrue(seen.isdisjoint(unknown))
+
+    def test_a_job_charged_below_zero_by_an_earlier_release_counts_as_failed(self):
+        """familiary/mcrit#181: a job a spawning worker and its job process both errored before
+        1.16.0 was left at attempts_left -1, which the queued query ($ne 0) took for queued forever
+        and the failed one (== 0) never matched."""
+        payload = {"method": "test_method", "descriptor": "legacy"}
+        legacy_id = self.queue.put(dict(payload))
+        self.queue._getCollection().update_one(
+            {"_id": legacy_id}, {"$set": {"attempts_left": -1, "started_at": datetime.now(), "last_error": "child worker exited (returncode 0) without producing a result_id"}}
+        )
+        self.assertEqual((0, 1), (self.queue.get_job_count(state="queued"), self.queue.get_job_count(state="failed")))
+        self.assertEqual([legacy_id], [job.job_id for job in self.queue.get_jobs(0, 0, state="failed")])
+        self.assertTrue(self.queue.get_job(legacy_id).is_failed)
+        self.assertEqual("failed", self.queue._identifyJobState(self.queue._getCollection().find_one({"_id": legacy_id})))
+        self.queue.refreshCounters()
+        self.assertEqual((0, 1), (self._counters()["queued"], self._counters()["failed"]))
+        self.assertIsNone(self.queue.next())
+        self.assertIsNone(self.queue.get_cached_job_id(payload))
+
+    def test_spending_an_attempt_stops_at_zero(self):
+        """Every path that unlocks a job and charges it the lost attempt took a job held at 0 to -1;
+        from above 0 they charge one attempt, as before."""
+        collection = self.queue._getCollection()
+        stale = datetime.now() - timedelta(seconds=self.queue.timeout + 60)
+        release_paths = {
+            "error": lambda job: job.error("$attempts_left is a message, not a field path"),
+            "release": lambda job: job.release(),
+            "release_all_jobs": lambda job: self.queue.release_all_jobs(),
+            "repair": lambda job: (collection.update_one({"_id": job.job_id}, {"$set": {"locked_at": stale}}), self.queue.repair()),
+        }
+        for name, release in release_paths.items():
+            for attempts_left, expected in ((2, 1), (1, 0), (0, 0)):
+                job_id = self.queue.put({"method": "test_method", "descriptor": f"{name}-{attempts_left}"})
+                job = self.queue.next()
+                assert job is not None
+                self.assertEqual(job_id, job.job_id)
+                collection.update_one({"_id": job_id}, {"$set": {"attempts_left": attempts_left}})
+                release(job)
+                document = collection.find_one({"_id": job_id})
+                assert document is not None
+                self.assertEqual((expected, None, None), (document["attempts_left"], document["locked_by"], document["locked_at"]), (name, attempts_left))
+                if name == "error":
+                    self.assertEqual("$attempts_left is a message, not a field path", document["last_error"])
+                # out of the way of the next round's next()
+                self.queue.delete_job(job_id)
 
     def test_filter_and_username_select_before_paging(self):
         for i in range(5):
@@ -586,6 +631,24 @@ class WorkerLivenessTest(TestCase):
 
     def _counters(self):
         return {c["name"]: c for c in self.worker_a._getQueueCounters().find({"name": "test_method"})}["test_method"]
+
+    def test_a_job_process_that_reads_its_job_after_a_reclaim_cannot_charge_it_below_zero(self):
+        """familiary/mcrit#181: a spawning worker judged dead while its job process starts has its
+        job reclaimed, the last attempt spent; the job process then reads the job unlocked and
+        errors it as unlocked, which took it to attempts_left -1 - queued forever, never failed."""
+        spawning_worker = self._claimed_by(self.worker_a, "addBinarySample")
+        self.worker_a._getCollection().update_one({"_id": spawning_worker.job_id}, {"$set": {"attempts_left": 1}})
+        self._age_heartbeat("Worker-a", self.timeout + 1)
+        self.server.release_orphaned_jobs()
+        self.assertEqual(0, self._document(spawning_worker.job_id)["attempts_left"])
+        job_process = self.worker_b.get_job(spawning_worker.job_id)
+        job_process.error("failed in the job process")
+        spawning_worker.error("child worker exited (returncode 0) without producing a result_id")
+        failed = self._document(spawning_worker.job_id)
+        self.assertEqual((0, None), (failed["attempts_left"], failed["locked_by"]))
+        self.assertEqual("failed", self.server._identifyJobState(failed))
+        self.assertEqual((0, 1), (self.server.get_job_count(state="queued"), self.server.get_job_count(state="failed")))
+        self.assertIsNone(self.worker_b.next())
 
     def test_releasing_all_jobs_moves_a_held_job_from_in_progress_to_queued(self):
         job = self._claimed_by(self.worker_a, "held")

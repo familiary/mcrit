@@ -65,6 +65,23 @@ reasoning is still at hand, rather than reconstructing it from the commit log at
   Scripts that read `functions.minhash` directly get `bytes` for functions hashed after the
   upgrade, hex for those hashed before it until the migration runs, and `""` for functions not
   hashed yet.
+### Fixed
+
+- **A job could be charged to `attempts_left` -1 and then counted as queued forever**
+  (familiary/mcrit#181). Before 1.16.0 a failure under `mcrit spawningworker` was charged twice, by
+  the job process and by the spawning worker, and a job process that reads its job only after it was
+  reclaimed from a spawning worker taken for dead errors it as unlocked; on a job with one attempt
+  left either took it to -1. The `queued` state query (`attempts_left` not 0) then kept such a job
+  queued for good, the `failed` one (exactly 0) never matched it, no worker took it, and
+  `Job.is_failed` said no, so `awaitResult` and a client awaiting the job polled forever. Every path
+  that releases a job and charges the lost attempt (`Job.error`, `Job.release`, the reclaim of a
+  dead worker's jobs, `release_all_jobs`, `repair`) now stops at 0, in the same write, and a job at
+  0 or below is failed everywhere: the state queries behind `GET /jobs`, the queue counters and
+  `is_failed` of both queues. Jobs already stored at -1 list and count as failed without a
+  migration; the cached counters move them on the next `GET /jobs/stats?with_refresh=true`. The
+  release is now an update pipeline, which needs MongoDB 4.2 or newer. Not fixed here: a job process
+  in that race still runs the job it no longer holds, and charges it a second attempt when it had
+  more than one left.
 
 ## [1.17.0] - 2026-12-07
 
