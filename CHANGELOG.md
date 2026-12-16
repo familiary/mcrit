@@ -23,9 +23,9 @@ reasoning is still at hand, rather than reconstructing it from the commit log at
   from `MINHASH_POOL_INDEXING_MIN_FUNCTIONS` (default 5,000) hashable functions per call, never for
   a query, and keeps that pool until the worker ends, in one pack per pool process instead of packs
   of 500. On 4 cores, a query of `ls` (163 functions) takes 0.7 s instead of 1.4 s, and hashing
-  bash's 1,941 functions 6.5 CPU-seconds instead of 10.8. The caveat is wall time on idle cores:
-  with nothing else running, bash hashed in 6.6 s instead of 4.7 s and its query took 9.9 s
-  instead of 8.5 s, while on a busy host the pool was the slower one (12.9 s against 4.8 s). The
+  bash's 1,941 functions 6.5 CPU-seconds instead of 10.8. Together with the escape cache below,
+  in-process hashing also wins on wall time on idle cores: bash hashes in 3.5 s instead of 4.7 s and
+  its query takes 6.4 s instead of 8.8 s; without the cache, the pool was still faster there. The
   minhashes are the same. `MINHASH_POOL_INDEXING = False` still never pools, and `0` pools every
   call as before. A job process of a `spawningworker` keeps its pool only for that job.
 - **Minhashing escapes each Intel instruction text once per process** ([familiary/mcrit#328]).
