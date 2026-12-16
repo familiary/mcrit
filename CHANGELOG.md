@@ -65,10 +65,11 @@ reasoning is still at hand, rather than reconstructing it from the commit log at
   Scripts that read `functions.minhash` directly get `bytes` for functions hashed after the
   upgrade, hex for those hashed before it until the migration runs, and `""` for functions not
   hashed yet.
+
 ### Fixed
 
 - **A job could be charged to `attempts_left` -1 and then counted as queued forever**
-  (familiary/mcrit#181). Before 1.16.0 a failure under `mcrit spawningworker` was charged twice, by
+  (#334). Before 1.16.0 a failure under `mcrit spawningworker` was charged twice, by
   the job process and by the spawning worker, and a job process that reads its job only after it was
   reclaimed from a spawning worker taken for dead errors it as unlocked; on a job with one attempt
   left either took it to -1. The `queued` state query (`attempts_left` not 0) then kept such a job
