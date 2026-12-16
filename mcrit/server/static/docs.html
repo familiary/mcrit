@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <meta name="robots" content="noindex">
+  <title>MCRIT API</title>
+  <link rel="stylesheet" href="/docs/docs.css">
+  <script src="/docs/docs.js" defer></script>
+</head>
+<body>
+  <header class="topbar">
+    <span class="brand">MCRIT API</span>
+    <span class="chip" id="api-version" hidden></span>
+    <span class="chip" id="openapi-version" hidden></span>
+    <a href="/openapi.json">openapi.json</a>
+    <span class="spacer"></span>
+  </header>
+  <div class="app">
+    <nav class="sidebar" aria-label="Operations">
+      <label class="visually-hidden" for="filter">Filter operations by path, method or client method</label>
+      <input class="filter" id="filter" type="search" placeholder="Filter: path, method, client method" autocomplete="off" spellcheck="false">
+      <div id="groups"></div>
+    </nav>
+    <main class="operation" id="operation" tabindex="-1">
+      <p class="status-line" id="load-status" role="status">Loading the API description from /openapi.json.</p>
+      <noscript><p>This page needs JavaScript to render the API. The description it renders is at <a href="/openapi.json">/openapi.json</a>.</p></noscript>
+    </main>
+  </div>
+</body>
+</html>

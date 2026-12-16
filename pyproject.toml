@@ -53,6 +53,8 @@ dependencies = [
 dev = [
     "build",
     "coverage",
+    # the OpenAPI document is validated against the OAI's 3.2 schema when this is installed (tests/testApiReference.py)
+    "jsonschema",
     "pre-commit",
     "pytest",
     "pytest-cov",
@@ -88,7 +90,7 @@ namespaces = false
 exclude = ["tests*", "data*", "docs*", "examples*", "plugins*"]
 
 [tool.setuptools.package-data]
-mcrit = ["cache/*.json"]
+mcrit = ["cache/*.json", "server/static/*"]
 
 [tool.ruff]
 target-version = "py312"

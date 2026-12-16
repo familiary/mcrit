@@ -1,0 +1,207 @@
+{
+  "arazzo": "1.0.1",
+  "info": {
+    "description": "Two job flows over the MCRIT API: submit, poll until the job has a result, fetch the result. The operations are those of openapi.json, next to this file.",
+    "title": "MCRIT workflows",
+    "version": "1.17.0"
+  },
+  "sourceDescriptions": [
+    {
+      "name": "mcrit",
+      "type": "openapi",
+      "url": "./openapi.json"
+    }
+  ],
+  "workflows": [
+    {
+      "description": "Schedules the matching job of a sample already in the instance, waits for it to finish and returns its result. GET /matches/sample/{sample_id} answers the job id that the later steps use.",
+      "inputs": {
+        "properties": {
+          "sample_id": {
+            "description": "The id of the stored sample to match.",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "sample_id"
+        ],
+        "type": "object"
+      },
+      "outputs": {
+        "matches": "$steps.fetch-result.outputs.result"
+      },
+      "steps": [
+        {
+          "description": "Schedule the matching job of the sample.",
+          "operationId": "$sourceDescriptions.mcrit.requestMatchesForSample",
+          "outputs": {
+            "job_id": "$response.body#/data"
+          },
+          "parameters": [
+            {
+              "in": "path",
+              "name": "sample_id",
+              "value": "$inputs.sample_id"
+            }
+          ],
+          "stepId": "submit",
+          "successCriteria": [
+            {
+              "condition": "$statusCode == 200"
+            }
+          ]
+        },
+        {
+          "description": "Poll the job until it has a result. A job still queued or running is asked again every 2 seconds, up to 300 times; a job that failed or was terminated ends the workflow.",
+          "onFailure": [
+            {
+              "criteria": [
+                {
+                  "condition": "$statusCode == 200 && $response.body#/data/terminated == false && $response.body#/data/attempts_left > 0"
+                }
+              ],
+              "name": "still-running",
+              "retryAfter": 2,
+              "retryLimit": 300,
+              "type": "retry"
+            },
+            {
+              "name": "job-failed-or-gone",
+              "type": "end"
+            }
+          ],
+          "operationId": "$sourceDescriptions.mcrit.getJobData",
+          "parameters": [
+            {
+              "in": "path",
+              "name": "job_id",
+              "value": "$steps.submit.outputs.job_id"
+            }
+          ],
+          "stepId": "wait-for-job",
+          "successCriteria": [
+            {
+              "condition": "$statusCode == 200 && $response.body#/data/result != null"
+            }
+          ]
+        },
+        {
+          "description": "Fetch the result the finished job stored.",
+          "operationId": "$sourceDescriptions.mcrit.getResultForJob",
+          "outputs": {
+            "result": "$response.body#/data"
+          },
+          "parameters": [
+            {
+              "in": "path",
+              "name": "job_id",
+              "value": "$steps.submit.outputs.job_id"
+            }
+          ],
+          "stepId": "fetch-result",
+          "successCriteria": [
+            {
+              "condition": "$statusCode == 200"
+            }
+          ]
+        }
+      ],
+      "summary": "Match a stored sample against the corpus, and fetch the matches.",
+      "workflowId": "match-a-stored-sample"
+    },
+    {
+      "description": "Uploads the binary, schedules its disassembly and matching, waits for the job to finish and returns its result. The binary is not kept.",
+      "inputs": {
+        "properties": {
+          "binary": {
+            "description": "The binary to match.",
+            "format": "binary",
+            "type": "string"
+          }
+        },
+        "required": [
+          "binary"
+        ],
+        "type": "object"
+      },
+      "outputs": {
+        "matches": "$steps.fetch-result.outputs.result"
+      },
+      "steps": [
+        {
+          "description": "Upload the binary and schedule its matching job.",
+          "operationId": "$sourceDescriptions.mcrit.requestMatchesForUnmappedBinary",
+          "outputs": {
+            "job_id": "$response.body#/data"
+          },
+          "requestBody": {
+            "contentType": "application/octet-stream",
+            "payload": "$inputs.binary"
+          },
+          "stepId": "submit",
+          "successCriteria": [
+            {
+              "condition": "$statusCode == 200"
+            }
+          ]
+        },
+        {
+          "description": "Poll the job until it has a result. A job still queued or running is asked again every 2 seconds, up to 300 times; a job that failed or was terminated ends the workflow.",
+          "onFailure": [
+            {
+              "criteria": [
+                {
+                  "condition": "$statusCode == 200 && $response.body#/data/terminated == false && $response.body#/data/attempts_left > 0"
+                }
+              ],
+              "name": "still-running",
+              "retryAfter": 2,
+              "retryLimit": 300,
+              "type": "retry"
+            },
+            {
+              "name": "job-failed-or-gone",
+              "type": "end"
+            }
+          ],
+          "operationId": "$sourceDescriptions.mcrit.getJobData",
+          "parameters": [
+            {
+              "in": "path",
+              "name": "job_id",
+              "value": "$steps.submit.outputs.job_id"
+            }
+          ],
+          "stepId": "wait-for-job",
+          "successCriteria": [
+            {
+              "condition": "$statusCode == 200 && $response.body#/data/result != null"
+            }
+          ]
+        },
+        {
+          "description": "Fetch the result the finished job stored.",
+          "operationId": "$sourceDescriptions.mcrit.getResultForJob",
+          "outputs": {
+            "result": "$response.body#/data"
+          },
+          "parameters": [
+            {
+              "in": "path",
+              "name": "job_id",
+              "value": "$steps.submit.outputs.job_id"
+            }
+          ],
+          "stepId": "fetch-result",
+          "successCriteria": [
+            {
+              "condition": "$statusCode == 200"
+            }
+          ]
+        }
+      ],
+      "summary": "Disassemble and match an unmapped binary that is not stored, and fetch the matches.",
+      "workflowId": "query-a-binary"
+    }
+  ]
+}

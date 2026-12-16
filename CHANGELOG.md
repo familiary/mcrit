@@ -15,6 +15,23 @@ reasoning is still at hand, rather than reconstructing it from the commit log at
 
 ## [Unreleased]
 
+### Added
+
+- **`GET /openapi.json` and `GET /docs`: the API as an OpenAPI 3.2 document, and a page that
+  renders it (#335).** The document comes from the route table that `docs/api_reference.md` does,
+  so `python -m mcrit.server.api_reference` writes both, and `--check` fails on any of its files
+  that is stale; `docs/mcrit.arazzo.json` describes the job flows as Arazzo workflows (match a
+  stored sample, or query a binary: submit, poll the job, fetch its result). The package ships the
+  document and the server reads it once, answering a strong `ETag` that a matching `If-None-Match`
+  turns into an empty `304`. The page is vanilla JavaScript with no CDN, under a strict
+  `Content-Security-Policy`; its try-it form keeps the `apitoken` in memory only, never in
+  storage, and sends it only to the origin the page came from. The costs: a `jsonschema` dev extra
+  for the validation test, and nothing at runtime. The caveat is the auth exemption: on a server
+  with `MCRIT_AUTH_TOKEN` set, these four GET routes answer without the token, because they hold
+  no instance data and a browser page cannot send one. The match is on the whole path, so `/docsX`
+  or `/docs/../samples` still ask for it, and every other route is unchanged;
+  `CrossSiteRequestMiddleware` still applies to them.
+
 ## [1.17.0] - 2026-12-07
 
 **Minor release: hardened imports and requests, a server that listens on loopback by default, and

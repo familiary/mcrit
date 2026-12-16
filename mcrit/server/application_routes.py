@@ -12,6 +12,7 @@ from mcrit.index.MinHashIndex import MinHashIndex
 from mcrit.server.FamilyResource import FamilyResource
 
 from .BlocksResource import BlocksResource
+from .DocumentationResource import DocumentationResource
 from .FunctionResource import FunctionResource
 from .JobResource import JobResource
 from .MatchResource import MatchResource
@@ -116,6 +117,14 @@ class CrossSiteRequestMiddleware:
         return True
 
 
+# The API description and the page that renders it (#335). They hold no instance data, and a page a
+# browser opens cannot send the token, so these GET routes are answered without it; every other route
+# still asks for it. The match is on the whole path that Falcon routes (a trailing slash is stripped
+# there, so /docs/ is the page), never a prefix: /docsX, /docs/../samples or /docs.js ask for the token.
+# CrossSiteRequestMiddleware applies to them as to any route.
+UNAUTHENTICATED_ROUTES = frozenset({"/openapi.json", "/docs", "/docs/docs.css", "/docs/docs.js"})
+
+
 # https://falcon.readthedocs.io/en/stable/user/quickstart.html#a-more-complex-example
 class AuthMiddleware:
     def __init__(self):
@@ -126,6 +135,8 @@ class AuthMiddleware:
 
     def process_request(self, req, resp):
         if McritConfig.AUTH_TOKEN in [None, ""]:
+            return
+        if req.method == "GET" and req.path in UNAUTHENTICATED_ROUTES:
             return
         token = req.get_header("apitoken")
 
@@ -194,8 +205,11 @@ def create_index():
     return index
 
 
-def get_app():
-    index = create_index()
+def get_app(index=None):
+    # index is given where only the route table is wanted (api_reference): no responder then runs, and
+    # no storage is opened
+    if index is None:
+        index = create_index()
     status_resource = StatusResource(index)
     family_resource = FamilyResource(index)
     sample_resource = SampleResource(index)
@@ -204,6 +218,7 @@ def get_app():
     block_resource = BlocksResource(index)
     query_resource = QueryResource(index)
     job_resource = JobResource(index)
+    documentation_resource = DocumentationResource()
 
     _app = falcon.App(middleware=[CrossSiteRequestMiddleware(), AuthMiddleware(), RepeatedParameterMiddleware()])
     _app.req_options.strip_url_path_trailing_slash = True
@@ -308,5 +323,11 @@ def get_app():
     _app.add_route("/jobs/{job_id}/rerun", job_resource, suffix="rerun")
     _app.add_route("/results/{result_id}", job_resource, suffix="results")
     _app.add_route("/results/{result_id}/job", job_resource, suffix="result_job")
+
+    # the OpenAPI document (#335) and the page that renders it; see UNAUTHENTICATED_ROUTES
+    _app.add_route("/openapi.json", documentation_resource, suffix="openapi")
+    _app.add_route("/docs", documentation_resource, suffix="page")
+    _app.add_route("/docs/docs.css", documentation_resource, suffix="stylesheet")
+    _app.add_route("/docs/docs.js", documentation_resource, suffix="script")
 
     return _app

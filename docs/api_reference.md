@@ -6,6 +6,8 @@ Every response but the raw bytes of `GET /samples/{sample_id}/binary` is a JSON 
 
 A query parameter given more than once answers 400 naming it (`RepeatedParameterMiddleware`), except the comma-list selectors `sample_ids` and `job_ids`, whose repeats read as their comma-joined form. Job and result ids in the paths of `/jobs/{job_id}` and `/results/{result_id}` are 24 hex digits in either case.
 
+The same endpoints as OpenAPI 3.2 are in `docs/openapi.json`, which the server answers at `GET /openapi.json`; `GET /docs` renders it as a page.
+
 | Method | Path | Description | Client |
 |---|---|---|---|
 | `GET` | `/` | Welcome message; a cheap reachability check for the server. | - |
@@ -39,6 +41,7 @@ A query parameter given more than once answers 400 naming it (`RepeatedParameter
 | `GET` | `/matches/sample/cross/{sample_ids}` | Schedule a cross matching job of the comma separated sample ids against each other (``sample_group_only=true``) or against the corpus; matching parameters as for ``/matches/sample/{sample_id}`` except ``shortlist_size`` (400 here). Answers the job id. | `requestMatchesCross` |
 | `GET` | `/matches/sample/{sample_id:int}` | Schedule a matching job of one sample against the whole corpus. Query parameters: ``minhash_score`` (0-100), ``pichash_size``, ``band_matches_required``, ``force_recalculation``, ``shortlist_size``, ``band_df_cutoff``, ``preset`` (``hunt`` or ``identification``); an unusable knob answers 400. Answers the job id. | `requestMatchesForSample` |
 | `GET` | `/matches/sample/{sample_id:int}/{sample_id_b:int}` | Schedule a matching job of one sample against another; matching parameters as for ``/matches/sample/{sample_id}`` except ``shortlist_size`` (400 here). Answers the job id. | `requestMatchesForSampleVs` |
+| `GET` | `/openapi.json` | The OpenAPI 3.2 document of this API (JSON), generated from the route table: the same file as docs/openapi.json. | - |
 | `POST` | `/query` | Schedule a matching job for an SMDA report (JSON body) that is not stored; matching parameters as for ``/matches/sample/{sample_id}``. Answers the job id. | `requestMatchesForSmdaReport` |
 | `POST` | `/query/binary` | Schedule disassembly and matching of an unmapped binary (request body); matching parameters as for ``/matches/sample/{sample_id}``. Answers the job id. | `requestMatchesForUnmappedBinary` |
 | `POST` | `/query/binary/mapped/{base_address}` | Schedule disassembly and matching of a memory dump (request body) mapped at ``base_address``; matching parameters as for ``/matches/sample/{sample_id}``. Answers the job id. | `requestMatchesForMappedBinary` |

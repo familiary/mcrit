@@ -1,0 +1,5331 @@
+{
+  "components": {
+    "parameters": {
+      "username": {
+        "description": "Who the request is made for; the jobs it creates are recorded with this name. MCRITweb and McritClient send it.",
+        "example": "analyst",
+        "in": "header",
+        "name": "username",
+        "required": false,
+        "schema": {
+          "type": "string"
+        }
+      }
+    },
+    "responses": {
+      "BrowserRefused": {
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/HttpError"
+            }
+          }
+        },
+        "description": "A browser request the server refuses. Without MCRIT_AUTH_TOKEN a job-scheduling GET cannot come from a browser (CrossSiteRequestMiddleware): use McritClient or curl."
+      },
+      "Unauthorized": {
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/HttpError"
+            }
+          }
+        },
+        "description": "The apitoken header is missing or not valid. Only a server started with MCRIT_AUTH_TOKEN asks for it."
+      }
+    },
+    "schemas": {
+      "Envelope": {
+        "properties": {
+          "data": {
+            "description": "The result on success; on failure an object whose message says why."
+          },
+          "status": {
+            "enum": [
+              "successful",
+              "failed"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "status",
+          "data"
+        ],
+        "type": "object"
+      },
+      "HttpError": {
+        "description": "The body the web framework answers a refused request with, for the refusals made before a responder runs.",
+        "properties": {
+          "description": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "title"
+        ],
+        "type": "object"
+      }
+    },
+    "securitySchemes": {
+      "apitoken": {
+        "description": "Required only when the server runs with MCRIT_AUTH_TOKEN. GET /openapi.json and the /docs page never need it.",
+        "in": "header",
+        "name": "apitoken",
+        "type": "apiKey"
+      }
+    }
+  },
+  "externalDocs": {
+    "description": "The Markdown reference, with the McritClient method of every endpoint.",
+    "url": "https://github.com/familiary/mcrit/blob/main/docs/api_reference.md"
+  },
+  "info": {
+    "description": "The REST API of an MCRIT instance. Every JSON answer is an envelope `{\"status\": \"successful\" | \"failed\", \"data\": ...}`; the raw bytes of `GET /samples/{sample_id}/binary` are the one exception. Send the `apitoken` header when the server runs with `MCRIT_AUTH_TOKEN`; `GET /openapi.json` and the `/docs` page are readable without it. An operation that schedules a job answers its job id in `data`, and `GET /jobs/{job_id}/result` returns the outcome once the job has finished.",
+    "license": {
+      "identifier": "GPL-3.0-only",
+      "name": "GPL-3.0-only"
+    },
+    "title": "MCRIT",
+    "version": "1.17.0"
+  },
+  "openapi": "3.2.0",
+  "paths": {
+    "/": {
+      "get": {
+        "description": "Welcome message; a cheap reachability check for the server.",
+        "operationId": "get_root",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/username"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            },
+            "description": "The answer; `data` holds the result."
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          }
+        },
+        "summary": "Welcome message; a cheap reachability check for the server.",
+        "tags": [
+          "Status"
+        ]
+      }
+    },
+    "/band_df_cutoff_coverage": {
+      "get": {
+        "description": "Schedule a job that measures what STORAGE_BAND_DF_CUTOFF skips - band hashes and postings over the cutoff, per band and in total (#201). ``band_df_cutoff`` evaluates another cutoff than the configured one. Answers the job id.\n\nThis operation schedules a job. Its outcome is served by [GET /jobs/{job_id}/result](#getResultForJob) once the job has finished.",
+        "operationId": "requestBandDfCutoffCoverage",
+        "parameters": [
+          {
+            "description": "The cutoff to measure, instead of the configured STORAGE_BAND_DF_CUTOFF: 0 to 9223372036854775807.",
+            "in": "query",
+            "name": "band_df_cutoff",
+            "required": false,
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/username"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "data": "6761f0c2a4e1b93d2c0f8a17",
+                  "status": "successful"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            },
+            "description": "The job is scheduled: `data` is its job id."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            },
+            "description": "The request is refused: a malformed or repeated parameter, or a body that cannot be used. `data.message` says which."
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/BrowserRefused"
+          }
+        },
+        "summary": "Schedule a job that measures what STORAGE_BAND_DF_CUTOFF skips - band hashes and postings over the cutoff, per band and in total (#201).",
+        "tags": [
+          "Maintenance"
+        ],
+        "x-mcrit-client": "requestBandDfCutoffCoverage",
+        "x-mcrit-job": true
+      }
+    },
+    "/complete_minhashes": {
+      "get": {
+        "description": "Schedule a job that calculates every missing minhash - for samples submitted with deferred hashing, or whose hashing job failed earlier - and finishes the samples it completes. Answers the job id.\n\nThis operation schedules a job. Its outcome is served by [GET /jobs/{job_id}/result](#getResultForJob) once the job has finished.",
+        "operationId": "completeMinhashes",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/username"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "data": "6761f0c2a4e1b93d2c0f8a17",
+                  "status": "successful"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            },
+            "description": "The job is scheduled: `data` is its job id."
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/BrowserRefused"
+          }
+        },
+        "summary": "Schedule a job that calculates every missing minhash - for samples submitted with deferred hashing, or whose hashing job failed earlier - and finishes the samples it completes.",
+        "tags": [
+          "Maintenance"
+        ],
+        "x-mcrit-client": "completeMinhashes",
+        "x-mcrit-job": true
+      }
+    },
+    "/config": {
+      "get": {
+        "description": "Not implemented; answers 501.",
+        "operationId": "get_config",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/username"
+          }
+        ],
+        "responses": {
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "501": {
+            "description": "Not implemented; the answer has no body."
+          }
+        },
+        "summary": "Not implemented; answers 501.",
+        "tags": [
+          "Status"
+        ]
+      }
+    },
+    "/delete_orphaned_queue_files": {
+      "post": {
+        "description": "Schedule a job that deletes the GridFS files and chunks no job refers to any more; with ``dry_run=true`` it only counts them. Answers the job id.\n\nThis operation schedules a job. Its outcome is served by [GET /jobs/{job_id}/result](#getResultForJob) once the job has finished.",
+        "operationId": "deleteOrphanedQueueFiles",
+        "parameters": [
+          {
+            "description": "Required: true to only count what would be deleted, false to delete it.",
+            "in": "query",
+            "name": "dry_run",
+            "required": true,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/username"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "data": "6761f0c2a4e1b93d2c0f8a17",
+                  "status": "successful"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            },
+            "description": "The job is scheduled: `data` is its job id."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            },
+            "description": "The request is refused: a malformed or repeated parameter, or a body that cannot be used. `data.message` says which."
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          }
+        },
+        "summary": "Schedule a job that deletes the GridFS files and chunks no job refers to any more; with ``dry_run=true`` it only counts them.",
+        "tags": [
+          "Maintenance"
+        ],
+        "x-mcrit-client": "deleteOrphanedQueueFiles",
+        "x-mcrit-job": true
+      }
+    },
+    "/delete_orphaned_sample_binaries": {
+      "post": {
+        "description": "Schedule a job that deletes the kept binaries (``sample_binaries``) no existing sample refers to any more; with ``dry_run=true`` it only counts them. Answers the job id.\n\nThis operation schedules a job. Its outcome is served by [GET /jobs/{job_id}/result](#getResultForJob) once the job has finished.",
+        "operationId": "deleteOrphanedSampleBinaries",
+        "parameters": [
+          {
+            "description": "Required: true to only count what would be deleted, false to delete it.",
+            "in": "query",
+            "name": "dry_run",
+            "required": true,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/username"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "data": "6761f0c2a4e1b93d2c0f8a17",
+                  "status": "successful"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            },
+            "description": "The job is scheduled: `data` is its job id."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            },
+            "description": "The request is refused: a malformed or repeated parameter, or a body that cannot be used. `data.message` says which."
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          }
+        },
+        "summary": "Schedule a job that deletes the kept binaries (``sample_binaries``) no existing sample refers to any more; with ``dry_run=true`` it only counts them.",
+        "tags": [
+          "Maintenance"
+        ],
+        "x-mcrit-client": "deleteOrphanedSampleBinaries",
+        "x-mcrit-job": true
+      }
+    },
+    "/export": {
+      "get": {
+        "description": "Export every family, sample and function entry (with minhashes) of the instance for import into another one. ``compress=true`` compresses the function entries per sample.",
+        "operationId": "getExportData",
+        "parameters": [
+          {
+            "description": "Compress the function entries of each sample when true.",
+            "in": "query",
+            "name": "compress",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/username"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            },
+            "description": "The answer; `data` holds the result."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            },
+            "description": "The request is refused: a malformed or repeated parameter, or a body that cannot be used. `data.message` says which."
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          }
+        },
+        "summary": "Export every family, sample and function entry (with minhashes) of the instance for import into another one.",
+        "tags": [
+          "Import & export"
+        ],
+        "x-mcrit-client": "getExportData"
+      }
+    },
+    "/export/{comma_separated_sample_ids}": {
+      "get": {
+        "description": "Export only the samples with the given comma separated ids, in the same format as ``/export``.",
+        "operationId": "get_export",
+        "parameters": [
+          {
+            "description": "Comma-separated sample ids.",
+            "example": "812,813",
+            "in": "path",
+            "name": "comma_separated_sample_ids",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Compress the function entries of each sample when true.",
+            "in": "query",
+            "name": "compress",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/username"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            },
+            "description": "The answer; `data` holds the result."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            },
+            "description": "The request is refused: a malformed or repeated parameter, or a body that cannot be used. `data.message` says which."
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          }
+        },
+        "summary": "Export only the samples with the given comma separated ids, in the same format as ``/export``.",
+        "tags": [
+          "Import & export"
+        ],
+        "x-mcrit-client": "getExportData"
+      }
+    },
+    "/families": {
+      "get": {
+        "description": "All families keyed by id; optional ``start`` (first family id) and ``limit``.",
+        "operationId": "getFamilies",
+        "parameters": [
+          {
+            "description": "Families per page; 0, or left out, answers all of them.",
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Position in the listing to start from; 0, or left out, is the first family.",
+            "in": "query",
+            "name": "start",
+            "required": false,
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/username"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            },
+            "description": "The answer; `data` holds the result."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            },
+            "description": "The request is refused: a malformed or repeated parameter, or a body that cannot be used. `data.message` says which."
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          }
+        },
+        "summary": "All families keyed by id; optional ``start`` (first family id) and ``limit``.",
+        "tags": [
+          "Families"
+        ],
+        "x-mcrit-client": "getFamilies"
+      }
+    },
+    "/families/ids": {
+      "post": {
+        "description": "The families with the comma-separated ids in the body, keyed by family id, without their sample lists; ids that are not found are left out.",
+        "operationId": "getFamiliesByIds",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/username"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "text/plain": {
+              "example": "7,8",
+              "schema": {
+                "description": "Comma-separated family ids.",
+                "pattern": "^\\d+(?:\\s*,\\s*\\d+)*$",
+                "type": "string"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            },
+            "description": "The answer; `data` holds the result."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            },
+            "description": "The request is refused: a malformed or repeated parameter, or a body that cannot be used. `data.message` says which."
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          }
+        },
+        "summary": "The families with the comma-separated ids in the body, keyed by family id, without their sample lists; ids that are not found are left out.",
+        "tags": [
+          "Families"
+        ],
+        "x-mcrit-client": "getFamiliesByIds"
+      }
+    },
+    "/families/{family_id}": {
+      "delete": {
+        "description": "Delete a family and its samples; with ``keep_samples=true`` the samples move to the unknown family instead. Unknown ids answer 404.",
+        "operationId": "deleteFamily",
+        "parameters": [
+          {
+            "description": "The family id.",
+            "example": 7,
+            "in": "path",
+            "name": "family_id",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Move the family's samples to the unknown family instead of deleting them when true.",
+            "in": "query",
+            "name": "keep_samples",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/username"
+          }
+        ],
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            },
+            "description": "Accepted: the change or the job is queued; `data` says which."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            },
+            "description": "The request is refused: a malformed or repeated parameter, or a body that cannot be used. `data.message` says which."
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            },
+            "description": "The id is unknown."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            },
+            "description": "Temporarily unavailable: retry later, as the Retry-After header says."
+          }
+        },
+        "summary": "Delete a family and its samples; with ``keep_samples=true`` the samples move to the unknown family instead.",
+        "tags": [
+          "Families"
+        ],
+        "x-mcrit-client": "deleteFamily"
+      },
+      "get": {
+        "description": "One family by id, with its samples unless ``with_samples=false``. Unknown ids answer 404.",
+        "operationId": "getFamily",
+        "parameters": [
+          {
+            "description": "The family id.",
+            "example": 7,
+            "in": "path",
+            "name": "family_id",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Include the sample list when true, the default; false leaves it out.",
+            "in": "query",
+            "name": "with_samples",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/username"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            },
+            "description": "The answer; `data` holds the result."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            },
+            "description": "The request is refused: a malformed or repeated parameter, or a body that cannot be used. `data.message` says which."
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            },
+            "description": "The id is unknown."
+          }
+        },
+        "summary": "One family by id, with its samples unless ``with_samples=false``.",
+        "tags": [
+          "Families"
+        ],
+        "x-mcrit-client": "getFamily"
+      },
+      "put": {
+        "description": "Modify a family; JSON body with ``family_name`` (alphanumeric, dots, dashes, underscores) and/or ``is_library``. Answers 202 on success, 400 for a malformed body.",
+        "operationId": "modifyFamily",
+        "parameters": [
+          {
+            "description": "The family id.",
+            "example": 7,
+            "in": "path",
+            "name": "family_id",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/username"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "example": {
+                "family_name": "win.emotet",
+                "is_library": false
+              },
+              "schema": {
+                "properties": {
+                  "actors": {
+                    "anyOf": [
+                      {
+                        "items": {
+                          "type": "string"
+                        },
+                        "type": "array"
+                      },
+                      {
+                        "type": "string"
+                      }
+                    ],
+                    "description": "The actors as a list of names, or as one comma-separated string."
+                  },
+                  "family_name": {
+                    "pattern": "^(?![\\-_.])(?!.*[\\-_.]{2})(?!.*[\\-_.]$)[a-zA-Z0-9._\\-]{0,64}$",
+                    "type": "string"
+                  },
+                  "is_library": {
+                    "anyOf": [
+                      {
+                        "type": "boolean"
+                      },
+                      {
+                        "enum": [
+                          "True",
+                          "False",
+                          "true",
+                          "false",
+                          "0",
+                          "1"
+                        ],
+                        "type": "string"
+                      },
+                      {
+                        "enum": [
+                          0,
+                          1
+                        ],
+                        "type": "integer"
+                      }
+                    ],
+                    "description": "A boolean. The server also reads the strings True, False, true, false, 0 and 1, and the integers 0 and 1, as booleans."
+                  }
+                },
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            },
+            "description": "Accepted: the change or the job is queued; `data` says which."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            },
+            "description": "The request is refused: a malformed or repeated parameter, or a body that cannot be used. `data.message` says which."
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          }
+        },
+        "summary": "Modify a family; JSON body with ``family_name`` (alphanumeric, dots, dashes, underscores) and/or ``is_library``.",
+        "tags": [
+          "Families"
+        ],
+        "x-mcrit-client": "modifyFamily"
+      }
+    },
+    "/functions": {
+      "get": {
+        "description": "Functions keyed by id, a page at a time; optional ``start`` (position in the function collection) and ``limit``, at most and by default MAX_FUNCTIONS_PER_PAGE (1000).",
+        "operationId": "getFunctions",
+        "parameters": [
+          {
+            "description": "Functions per page: at most, and by default, 1000.",
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Position in the function collection to start from; 0, or left out, is the first.",
+            "in": "query",
+            "name": "start",
+            "required": false,
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/username"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            },
+            "description": "The answer; `data` holds the result."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            },
+            "description": "The request is refused: a malformed or repeated parameter, or a body that cannot be used. `data.message` says which."
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          }
+        },
+        "summary": "Functions keyed by id, a page at a time; optional ``start`` (position in the function collection) and ``limit``, at most and by default MAX_FUNCTIONS_PER_PAGE (1000).",
+        "tags": [
+          "Functions"
+        ],
+        "x-mcrit-client": "getFunctions"
+      },
+      "post": {
+        "description": "The functions with the comma separated ids given in the request body, keyed by id; with ``with_label_only=true`` only those carrying a label. More than MAX_FUNCTION_IDS (10000) ids answer 400.",
+        "operationId": "getFunctionsByIds",
+        "parameters": [
+          {
+            "description": "Only the functions that carry a label when true.",
+            "in": "query",
+            "name": "with_label_only",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/username"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "text/plain": {
+              "example": "1,2,3",
+              "schema": {
+                "description": "Comma-separated function ids, at most 10000.",
+                "pattern": "^\\d+(?:\\s*,\\s*\\d+)*$",
+                "type": "string"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            },
+            "description": "The answer; `data` holds the result."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            },
+            "description": "The request is refused: a malformed or repeated parameter, or a body that cannot be used. `data.message` says which."
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          }
+        },
+        "summary": "The functions with the comma separated ids given in the request body, keyed by id; with ``with_label_only=true`` only those carrying a label.",
+        "tags": [
+          "Functions"
+        ],
+        "x-mcrit-client": "getFunctionsByIds"
+      }
+    },
+    "/functions/{function_id}": {
+      "get": {
+        "description": "One function by id, with its disassembly when ``with_xcfg=true``. Unknown ids answer 404.",
+        "operationId": "getFunctionById",
+        "parameters": [
+          {
+            "description": "The function id.",
+            "example": 10001,
+            "in": "path",
+            "name": "function_id",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Include the disassembly of the function when true.",
+            "in": "query",
+            "name": "with_xcfg",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/username"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            },
+            "description": "The answer; `data` holds the result."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            },
+            "description": "The request is refused: a malformed or repeated parameter, or a body that cannot be used. `data.message` says which."
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            },
+            "description": "The id is unknown."
+          }
+        },
+        "summary": "One function by id, with its disassembly when ``with_xcfg=true``.",
+        "tags": [
+          "Functions"
+        ],
+        "x-mcrit-client": "getFunctionById"
+      },
+      "put": {
+        "description": "Rename a function; JSON body with ``function_name`` (up to 256 printable chars). The name is recorded as a label by the requesting user. Answers 200 on success (the rename is synchronous, not a job), 400 for a malformed body, 404 for an unknown id.",
+        "operationId": "modifyFunction",
+        "parameters": [
+          {
+            "description": "The function id.",
+            "example": 10001,
+            "in": "path",
+            "name": "function_id",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/username"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "example": {
+                "function_name": "decrypt_config"
+              },
+              "schema": {
+                "properties": {
+                  "function_name": {
+                    "pattern": "^[ -~]{0,256}$",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "function_name"
+                ],
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            },
+            "description": "The answer; `data` holds the result."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            },
+            "description": "The request is refused: a malformed or repeated parameter, or a body that cannot be used. `data.message` says which."
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            },
+            "description": "The id is unknown."
+          }
+        },
+        "summary": "Rename a function; JSON body with ``function_name`` (up to 256 printable chars).",
+        "tags": [
+          "Functions"
+        ],
+        "x-mcrit-client": "modifyFunction"
+      }
+    },
+    "/import": {
+      "post": {
+        "description": "Import the JSON body an export produced. Adds to the instance (ids are remapped, existing samples by sha256 are skipped); it does not replace it. Answers an import report.",
+        "operationId": "addImportData",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/username"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "description": "An export as GET /export writes it.",
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            },
+            "description": "The answer; `data` holds the result."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            },
+            "description": "The request is refused: a malformed or repeated parameter, or a body that cannot be used. `data.message` says which."
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          }
+        },
+        "summary": "Import the JSON body an export produced.",
+        "tags": [
+          "Import & export"
+        ],
+        "x-mcrit-client": "addImportData"
+      }
+    },
+    "/jobs": {
+      "delete": {
+        "description": "Delete jobs matching all given filters: ``method``, ``created_before`` and ``finished_before`` (``YYYY-MM-DD`` or ``YYYY-MM-DDTHH:MM:SS``; any other value answers 400). Answers ``num_deleted``.",
+        "operationId": "deleteQueueData",
+        "parameters": [
+          {
+            "description": "Only jobs created before this date: YYYY-MM-DD or YYYY-MM-DDTHH:MM:SS.",
+            "in": "query",
+            "name": "created_before",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Only jobs finished before this date: YYYY-MM-DD or YYYY-MM-DDTHH:MM:SS.",
+            "in": "query",
+            "name": "finished_before",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Only jobs of this method name.",
+            "in": "query",
+            "name": "method",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/username"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            },
+            "description": "The answer; `data` holds the result."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            },
+            "description": "The request is refused: a malformed or repeated parameter, or a body that cannot be used. `data.message` says which."
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          }
+        },
+        "summary": "Delete jobs matching all given filters: ``method``, ``created_before`` and ``finished_before`` (``YYYY-MM-DD`` or ``YYYY-MM-DDTHH:MM:SS``; any other value answers 400).",
+        "tags": [
+          "Jobs"
+        ],
+        "x-mcrit-client": "deleteQueueData"
+      },
+      "get": {
+        "description": "The queued jobs, newest first unless ``ascending=true``; ``start``, ``limit``, and the filters ``method`` (job method name), ``state``, ``filter`` (substring of the job descriptor), ``username`` (who requested the job), ``sample_ids`` (comma-separated; jobs of ``method``, which it requires, by their first argument, else a 400) and ``job_ids`` (comma-separated).",
+        "operationId": "getJobCount",
+        "parameters": [
+          {
+            "description": "Oldest first when true; newest first by default.",
+            "in": "query",
+            "name": "ascending",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "description": "Only jobs whose descriptor contains this text.",
+            "in": "query",
+            "name": "filter",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Comma-separated job ids.",
+            "in": "query",
+            "name": "job_ids",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Jobs per page; 0, or left out, answers all of them.",
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Only jobs of this method name.",
+            "in": "query",
+            "name": "method",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Comma-separated sample ids. With method, which it requires, the jobs of that method whose first argument is one of them.",
+            "example": "812,813",
+            "in": "query",
+            "name": "sample_ids",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Position in the job listing to start from; 0, or left out, is the first job.",
+            "in": "query",
+            "name": "start",
+            "required": false,
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Only jobs in this state: queued, in_progress, finished, failed or terminated.",
+            "in": "query",
+            "name": "state",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Only jobs requested by this user (the username header is a different parameter).",
+            "example": "analyst",
+            "in": "query",
+            "name": "username",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/username"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            },
+            "description": "The answer; `data` holds the result."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            },
+            "description": "The request is refused: a malformed or repeated parameter, or a body that cannot be used. `data.message` says which."
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          }
+        },
+        "summary": "The queued jobs, newest first unless ``ascending=true``; ``start``, ``limit``, and the filters ``method`` (job method name), ``state``, ``filter`` (substring of the job descriptor), ``username`` (who requested the job), ``sample_ids`` (comma-separated; jobs of ``method``, which it requires, by their first argument, else a 400) and ``job_ids`` (comma-separated).",
+        "tags": [
+          "Jobs"
+        ],
+        "x-mcrit-client": "getJobCount"
+      }
+    },
+    "/jobs/count": {
+      "get": {
+        "description": "How many jobs match the same selection ``GET /jobs`` takes, without paging through them. Answers ``count``.",
+        "operationId": "getQueueCount",
+        "parameters": [
+          {
+            "description": "Only jobs whose descriptor contains this text.",
+            "in": "query",
+            "name": "filter",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Comma-separated job ids.",
+            "in": "query",
+            "name": "job_ids",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Only jobs of this method name.",
+            "in": "query",
+            "name": "method",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Comma-separated sample ids. With method, which it requires, the jobs of that method whose first argument is one of them.",
+            "example": "812,813",
+            "in": "query",
+            "name": "sample_ids",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Only jobs in this state: queued, in_progress, finished, failed or terminated.",
+            "in": "query",
+            "name": "state",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Only jobs requested by this user (the username header is a different parameter).",
+            "example": "analyst",
+            "in": "query",
+            "name": "username",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/username"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            },
+            "description": "The answer; `data` holds the result."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            },
+            "description": "The request is refused: a malformed or repeated parameter, or a body that cannot be used. `data.message` says which."
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          }
+        },
+        "summary": "How many jobs match the same selection ``GET /jobs`` takes, without paging through them.",
+        "tags": [
+          "Jobs"
+        ],
+        "x-mcrit-client": "getQueueCount"
+      }
+    },
+    "/jobs/stats": {
+      "get": {
+        "description": "Queue statistics per method and state; ``with_refresh=true`` recounts instead of answering the cached numbers.",
+        "operationId": "getQueueStatistics",
+        "parameters": [
+          {
+            "description": "Recount the queue statistics instead of answering the cached numbers when true.",
+            "in": "query",
+            "name": "with_refresh",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/username"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            },
+            "description": "The answer; `data` holds the result."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            },
+            "description": "The request is refused: a malformed or repeated parameter, or a body that cannot be used. `data.message` says which."
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          }
+        },
+        "summary": "Queue statistics per method and state; ``with_refresh=true`` recounts instead of answering the cached numbers.",
+        "tags": [
+          "Jobs"
+        ],
+        "x-mcrit-client": "getQueueStatistics"
+      }
+    },
+    "/jobs/{job_id}": {
+      "delete": {
+        "description": "Delete one job (and its result) by id.",
+        "operationId": "deleteJob",
+        "parameters": [
+          {
+            "description": "The job id: 24 hex digits.",
+            "example": "6761f0c2a4e1b93d2c0f8a17",
+            "in": "path",
+            "name": "job_id",
+            "required": true,
+            "schema": {
+              "pattern": "^[0-9a-fA-F]{24}$",
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/username"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            },
+            "description": "The answer; `data` holds the result."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            },
+            "description": "The request is refused: a malformed or repeated parameter, or a body that cannot be used. `data.message` says which."
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            },
+            "description": "The id is unknown."
+          }
+        },
+        "summary": "Delete one job (and its result) by id.",
+        "tags": [
+          "Jobs"
+        ],
+        "x-mcrit-client": "deleteJob"
+      },
+      "get": {
+        "description": "One job by its 24 hex digit id. Malformed ids answer 400, unknown ones 404.",
+        "operationId": "getJobData",
+        "parameters": [
+          {
+            "description": "The job id: 24 hex digits.",
+            "example": "6761f0c2a4e1b93d2c0f8a17",
+            "in": "path",
+            "name": "job_id",
+            "required": true,
+            "schema": {
+              "pattern": "^[0-9a-fA-F]{24}$",
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/username"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            },
+            "description": "The answer; `data` holds the result."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            },
+            "description": "The request is refused: a malformed or repeated parameter, or a body that cannot be used. `data.message` says which."
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            },
+            "description": "The id is unknown."
+          }
+        },
+        "summary": "One job by its 24 hex digit id.",
+        "tags": [
+          "Jobs"
+        ],
+        "x-mcrit-client": "getJobData"
+      }
+    },
+    "/jobs/{job_id}/rerun": {
+      "post": {
+        "description": "Queue a finished, failed or terminated analysis again with what it was given (familiary/mcritweb#55). Answers the new job's id.\n\nThis operation schedules a job. Its outcome is served by [GET /jobs/{job_id}/result](#getResultForJob) once the job has finished.",
+        "operationId": "requestJobRerun",
+        "parameters": [
+          {
+            "description": "The job id: 24 hex digits.",
+            "example": "6761f0c2a4e1b93d2c0f8a17",
+            "in": "path",
+            "name": "job_id",
+            "required": true,
+            "schema": {
+              "pattern": "^[0-9a-fA-F]{24}$",
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/username"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "data": "6761f0c2a4e1b93d2c0f8a17",
+                  "status": "successful"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            },
+            "description": "The job is scheduled: `data` is its job id."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            },
+            "description": "The request is refused: a malformed or repeated parameter, or a body that cannot be used. `data.message` says which."
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            },
+            "description": "The id is unknown."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            },
+            "description": "The request conflicts with the state of the instance; `data.message` says why."
+          }
+        },
+        "summary": "Queue a finished, failed or terminated analysis again with what it was given (familiary/mcritweb#55).",
+        "tags": [
+          "Jobs"
+        ],
+        "x-mcrit-client": "requestJobRerun",
+        "x-mcrit-job": true
+      }
+    },
+    "/jobs/{job_id}/result": {
+      "get": {
+        "description": "The result of a job by job id, or null while it is not finished; ``compact=true`` strips the per-function matches.",
+        "operationId": "getResultForJob",
+        "parameters": [
+          {
+            "description": "The job id: 24 hex digits.",
+            "example": "6761f0c2a4e1b93d2c0f8a17",
+            "in": "path",
+            "name": "job_id",
+            "required": true,
+            "schema": {
+              "pattern": "^[0-9a-fA-F]{24}$",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Strip the per-function matches from the result when true.",
+            "in": "query",
+            "name": "compact",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/username"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            },
+            "description": "The answer; `data` holds the result."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            },
+            "description": "The request is refused: a malformed or repeated parameter, or a body that cannot be used. `data.message` says which."
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            },
+            "description": "The id is unknown."
+          }
+        },
+        "summary": "The result of a job by job id, or null while it is not finished; ``compact=true`` strips the per-function matches.",
+        "tags": [
+          "Results"
+        ],
+        "x-mcrit-client": "getResultForJob"
+      }
+    },
+    "/matches/function/{function_id}": {
+      "get": {
+        "description": "Not implemented; answers 501.",
+        "operationId": "get_matches_function",
+        "parameters": [
+          {
+            "description": "The function id.",
+            "example": 10001,
+            "in": "path",
+            "name": "function_id",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/username"
+          }
+        ],
+        "responses": {
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "501": {
+            "description": "Not implemented; the answer has no body."
+          }
+        },
+        "summary": "Not implemented; answers 501.",
+        "tags": [
+          "Matching"
+        ]
+      }
+    },
+    "/matches/function/{function_id}/{function_id_b}": {
+      "get": {
+        "description": "Compare two functions directly: their minhash score, pichash equality and the matched function entry. Unknown ids answer 404.",
+        "operationId": "getMatchFunctionVs",
+        "parameters": [
+          {
+            "description": "The function id.",
+            "example": 10001,
+            "in": "path",
+            "name": "function_id",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "description": "The id of the second function.",
+            "example": 10002,
+            "in": "path",
+            "name": "function_id_b",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/username"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            },
+            "description": "The answer; `data` holds the result."
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            },
+            "description": "The id is unknown."
+          }
+        },
+        "summary": "Compare two functions directly: their minhash score, pichash equality and the matched function entry.",
+        "tags": [
+          "Matching"
+        ],
+        "x-mcrit-client": "getMatchFunctionVs"
+      }
+    },
+    "/matches/sample/cross/{sample_ids}": {
+      "get": {
+        "description": "Schedule a cross matching job of the comma separated sample ids against each other (``sample_group_only=true``) or against the corpus; matching parameters as for ``/matches/sample/{sample_id}`` except ``shortlist_size`` (400 here). Answers the job id.\n\nThis operation schedules a job. Its outcome is served by [GET /jobs/{job_id}/result](#getResultForJob) once the job has finished.",
+        "operationId": "requestMatchesCross",
+        "parameters": [
+          {
+            "description": "Comma-separated sample ids.",
+            "example": "812,813",
+            "in": "path",
+            "name": "sample_ids",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Skip band hashes that more samples share than this; 0 turns the cutoff off. Left out, the configured STORAGE_BAND_DF_CUTOFF applies. Not an integer answers 400.",
+            "in": "query",
+            "name": "band_df_cutoff",
+            "required": false,
+            "schema": {
+              "maximum": 9223372036854775807,
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "How many LSH bands two functions must share before they become a candidate match. Left out, the configured BAND_MATCHES_REQUIRED applies.",
+            "example": 2,
+            "in": "query",
+            "name": "band_matches_required",
+            "required": false,
+            "schema": {
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Ignore a stored result for these parameters and run the job again.",
+            "in": "query",
+            "name": "force_recalculation",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "description": "The minhash score a match needs, from 0 to 100; other values are clamped to that range.",
+            "example": 50,
+            "in": "query",
+            "name": "minhash_score",
+            "required": false,
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "description": "The minimum size of a function for PicHash matching. Left out, the configured PICHASH_SIZE applies.",
+            "in": "query",
+            "name": "pichash_size",
+            "required": false,
+            "schema": {
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "A bundle of knobs: hunt looks for every related sample, identification for what a sample is. A knob the request sets itself keeps its value.",
+            "example": "hunt",
+            "in": "query",
+            "name": "preset",
+            "required": false,
+            "schema": {
+              "enum": [
+                "hunt",
+                "identification"
+              ],
+              "type": "string"
+            }
+          },
+          {
+            "description": "Match only among the samples the request names (a cross compare); no shortlist applies then.",
+            "in": "query",
+            "name": "sample_group_only",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "description": "Refused with 400 here: a match restricted to the samples it names takes no shortlist.",
+            "example": 100,
+            "in": "query",
+            "name": "shortlist_size",
+            "required": false,
+            "schema": {
+              "maximum": 9223372036854775807,
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/username"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "data": "6761f0c2a4e1b93d2c0f8a17",
+                  "status": "successful"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            },
+            "description": "The job is scheduled: `data` is its job id."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            },
+            "description": "The request is refused: a malformed or repeated parameter, or a body that cannot be used. `data.message` says which."
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/BrowserRefused"
+          }
+        },
+        "summary": "Schedule a cross matching job of the comma separated sample ids against each other (``sample_group_only=true``) or against the corpus; matching parameters as for ``/matches/sample/{sample_id}`` except ``shortlist_size`` (400 here).",
+        "tags": [
+          "Matching"
+        ],
+        "x-mcrit-client": "requestMatchesCross",
+        "x-mcrit-job": true
+      }
+    },
+    "/matches/sample/{sample_id}": {
+      "get": {
+        "description": "Schedule a matching job of one sample against the whole corpus. Query parameters: ``minhash_score`` (0-100), ``pichash_size``, ``band_matches_required``, ``force_recalculation``, ``shortlist_size``, ``band_df_cutoff``, ``preset`` (``hunt`` or ``identification``); an unusable knob answers 400. Answers the job id.\n\nThis operation schedules a job. Its outcome is served by [GET /jobs/{job_id}/result](#getResultForJob) once the job has finished.",
+        "operationId": "requestMatchesForSample",
+        "parameters": [
+          {
+            "description": "The sample id.",
+            "example": 812,
+            "in": "path",
+            "name": "sample_id",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Skip band hashes that more samples share than this; 0 turns the cutoff off. Left out, the configured STORAGE_BAND_DF_CUTOFF applies. Not an integer answers 400.",
+            "in": "query",
+            "name": "band_df_cutoff",
+            "required": false,
+            "schema": {
+              "maximum": 9223372036854775807,
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "How many LSH bands two functions must share before they become a candidate match. Left out, the configured BAND_MATCHES_REQUIRED applies.",
+            "example": 2,
+            "in": "query",
+            "name": "band_matches_required",
+            "required": false,
+            "schema": {
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Ignore a stored result for these parameters and run the job again.",
+            "in": "query",
+            "name": "force_recalculation",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "description": "The minhash score a match needs, from 0 to 100; other values are clamped to that range.",
+            "example": 50,
+            "in": "query",
+            "name": "minhash_score",
+            "required": false,
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "description": "The minimum size of a function for PicHash matching. Left out, the configured PICHASH_SIZE applies.",
+            "in": "query",
+            "name": "pichash_size",
+            "required": false,
+            "schema": {
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "A bundle of knobs: hunt looks for every related sample, identification for what a sample is. A knob the request sets itself keeps its value.",
+            "example": "hunt",
+            "in": "query",
+            "name": "preset",
+            "required": false,
+            "schema": {
+              "enum": [
+                "hunt",
+                "identification"
+              ],
+              "type": "string"
+            }
+          },
+          {
+            "description": "Match only among the samples the request names (a cross compare); no shortlist applies then.",
+            "in": "query",
+            "name": "sample_group_only",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "description": "How many corpus samples the exact matching stage looks at; 0 turns the shortlist off. Left out, the configured MINHASH_MATCHING_SHORTLIST_SIZE applies. Not an integer answers 400.",
+            "example": 100,
+            "in": "query",
+            "name": "shortlist_size",
+            "required": false,
+            "schema": {
+              "maximum": 9223372036854775807,
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/username"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "data": "6761f0c2a4e1b93d2c0f8a17",
+                  "status": "successful"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            },
+            "description": "The job is scheduled: `data` is its job id."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            },
+            "description": "The request is refused: a malformed or repeated parameter, or a body that cannot be used. `data.message` says which."
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/BrowserRefused"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            },
+            "description": "The id is unknown."
+          }
+        },
+        "summary": "Schedule a matching job of one sample against the whole corpus.",
+        "tags": [
+          "Matching"
+        ],
+        "x-mcrit-client": "requestMatchesForSample",
+        "x-mcrit-job": true
+      }
+    },
+    "/matches/sample/{sample_id}/{sample_id_b}": {
+      "get": {
+        "description": "Schedule a matching job of one sample against another; matching parameters as for ``/matches/sample/{sample_id}`` except ``shortlist_size`` (400 here). Answers the job id.\n\nThis operation schedules a job. Its outcome is served by [GET /jobs/{job_id}/result](#getResultForJob) once the job has finished.",
+        "operationId": "requestMatchesForSampleVs",
+        "parameters": [
+          {
+            "description": "The sample id.",
+            "example": 812,
+            "in": "path",
+            "name": "sample_id",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "description": "The id of the second sample.",
+            "example": 813,
+            "in": "path",
+            "name": "sample_id_b",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Skip band hashes that more samples share than this; 0 turns the cutoff off. Left out, the configured STORAGE_BAND_DF_CUTOFF applies. Not an integer answers 400.",
+            "in": "query",
+            "name": "band_df_cutoff",
+            "required": false,
+            "schema": {
+              "maximum": 9223372036854775807,
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "How many LSH bands two functions must share before they become a candidate match. Left out, the configured BAND_MATCHES_REQUIRED applies.",
+            "example": 2,
+            "in": "query",
+            "name": "band_matches_required",
+            "required": false,
+            "schema": {
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Ignore a stored result for these parameters and run the job again.",
+            "in": "query",
+            "name": "force_recalculation",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "description": "The minhash score a match needs, from 0 to 100; other values are clamped to that range.",
+            "example": 50,
+            "in": "query",
+            "name": "minhash_score",
+            "required": false,
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "description": "The minimum size of a function for PicHash matching. Left out, the configured PICHASH_SIZE applies.",
+            "in": "query",
+            "name": "pichash_size",
+            "required": false,
+            "schema": {
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "A bundle of knobs: hunt looks for every related sample, identification for what a sample is. A knob the request sets itself keeps its value.",
+            "example": "hunt",
+            "in": "query",
+            "name": "preset",
+            "required": false,
+            "schema": {
+              "enum": [
+                "hunt",
+                "identification"
+              ],
+              "type": "string"
+            }
+          },
+          {
+            "description": "Match only among the samples the request names (a cross compare); no shortlist applies then.",
+            "in": "query",
+            "name": "sample_group_only",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "description": "Refused with 400 here: a match of one sample against another takes no shortlist.",
+            "example": 100,
+            "in": "query",
+            "name": "shortlist_size",
+            "required": false,
+            "schema": {
+              "maximum": 9223372036854775807,
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/username"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "data": "6761f0c2a4e1b93d2c0f8a17",
+                  "status": "successful"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            },
+            "description": "The job is scheduled: `data` is its job id."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            },
+            "description": "The request is refused: a malformed or repeated parameter, or a body that cannot be used. `data.message` says which."
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/BrowserRefused"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            },
+            "description": "The id is unknown."
+          }
+        },
+        "summary": "Schedule a matching job of one sample against another; matching parameters as for ``/matches/sample/{sample_id}`` except ``shortlist_size`` (400 here).",
+        "tags": [
+          "Matching"
+        ],
+        "x-mcrit-client": "requestMatchesForSampleVs",
+        "x-mcrit-job": true
+      }
+    },
+    "/openapi.json": {
+      "get": {
+        "description": "The OpenAPI 3.2 document of this API (JSON), generated from the route table: the same file as docs/openapi.json.",
+        "operationId": "get_openapi_json",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/username"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "description": "An OpenAPI 3.2 document (this one).",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "The OpenAPI 3.2 document of this API.",
+            "headers": {
+              "ETag": {
+                "description": "A strong ETag of the document's bytes, which If-None-Match can send back.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "304": {
+            "description": "Not modified: the ETag in If-None-Match is current, so the document is not sent again.",
+            "headers": {
+              "ETag": {
+                "description": "The current strong ETag.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "security": [],
+        "summary": "The OpenAPI 3.2 document of this API (JSON), generated from the route table: the same file as docs/openapi.json.",
+        "tags": [
+          "Status"
+        ]
+      }
+    },
+    "/query": {
+      "post": {
+        "description": "Schedule a matching job for an SMDA report (JSON body) that is not stored; matching parameters as for ``/matches/sample/{sample_id}``. Answers the job id.\n\nThis operation schedules a job. Its outcome is served by [GET /jobs/{job_id}/result](#getResultForJob) once the job has finished.",
+        "operationId": "requestMatchesForSmdaReport",
+        "parameters": [
+          {
+            "description": "Skip band hashes that more samples share than this; 0 turns the cutoff off. Left out, the configured STORAGE_BAND_DF_CUTOFF applies. Not an integer answers 400.",
+            "in": "query",
+            "name": "band_df_cutoff",
+            "required": false,
+            "schema": {
+              "maximum": 9223372036854775807,
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "How many LSH bands two functions must share before they become a candidate match. Left out, the configured BAND_MATCHES_REQUIRED applies.",
+            "example": 2,
+            "in": "query",
+            "name": "band_matches_required",
+            "required": false,
+            "schema": {
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Ignore a stored result for these parameters and run the job again.",
+            "in": "query",
+            "name": "force_recalculation",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "description": "The minhash score a match needs, from 0 to 100; other values are clamped to that range.",
+            "example": 50,
+            "in": "query",
+            "name": "minhash_score",
+            "required": false,
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "description": "The minimum size of a function for PicHash matching. Left out, the configured PICHASH_SIZE applies.",
+            "in": "query",
+            "name": "pichash_size",
+            "required": false,
+            "schema": {
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "A bundle of knobs: hunt looks for every related sample, identification for what a sample is. A knob the request sets itself keeps its value.",
+            "example": "hunt",
+            "in": "query",
+            "name": "preset",
+            "required": false,
+            "schema": {
+              "enum": [
+                "hunt",
+                "identification"
+              ],
+              "type": "string"
+            }
+          },
+          {
+            "description": "Match only among the samples the request names (a cross compare); no shortlist applies then.",
+            "in": "query",
+            "name": "sample_group_only",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "description": "How many corpus samples the exact matching stage looks at; 0 turns the shortlist off. Left out, the configured MINHASH_MATCHING_SHORTLIST_SIZE applies. Not an integer answers 400.",
+            "example": 100,
+            "in": "query",
+            "name": "shortlist_size",
+            "required": false,
+            "schema": {
+              "maximum": 9223372036854775807,
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/username"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "description": "An SMDA disassembly report as smda writes it. A report smda refuses answers 400.",
+                "type": "object"
+              }
+            }
+          },
+          "description": "The SMDA report to match; it is not stored.",
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "data": "6761f0c2a4e1b93d2c0f8a17",
+                  "status": "successful"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            },
+            "description": "The job is scheduled: `data` is its job id."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            },
+            "description": "The request is refused: a malformed or repeated parameter, or a body that cannot be used. `data.message` says which."
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          }
+        },
+        "summary": "Schedule a matching job for an SMDA report (JSON body) that is not stored; matching parameters as for ``/matches/sample/{sample_id}``.",
+        "tags": [
+          "Query"
+        ],
+        "x-mcrit-client": "requestMatchesForSmdaReport",
+        "x-mcrit-job": true
+      }
+    },
+    "/query/binary": {
+      "post": {
+        "description": "Schedule disassembly and matching of an unmapped binary (request body); matching parameters as for ``/matches/sample/{sample_id}``. Answers the job id.\n\nThis operation schedules a job. Its outcome is served by [GET /jobs/{job_id}/result](#getResultForJob) once the job has finished.",
+        "operationId": "requestMatchesForUnmappedBinary",
+        "parameters": [
+          {
+            "description": "Skip band hashes that more samples share than this; 0 turns the cutoff off. Left out, the configured STORAGE_BAND_DF_CUTOFF applies. Not an integer answers 400.",
+            "in": "query",
+            "name": "band_df_cutoff",
+            "required": false,
+            "schema": {
+              "maximum": 9223372036854775807,
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "How many LSH bands two functions must share before they become a candidate match. Left out, the configured BAND_MATCHES_REQUIRED applies.",
+            "example": 2,
+            "in": "query",
+            "name": "band_matches_required",
+            "required": false,
+            "schema": {
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Ignore a stored result for these parameters and run the job again.",
+            "in": "query",
+            "name": "force_recalculation",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "description": "The minhash score a match needs, from 0 to 100; other values are clamped to that range.",
+            "example": 50,
+            "in": "query",
+            "name": "minhash_score",
+            "required": false,
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "description": "The minimum size of a function for PicHash matching. Left out, the configured PICHASH_SIZE applies.",
+            "in": "query",
+            "name": "pichash_size",
+            "required": false,
+            "schema": {
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "A bundle of knobs: hunt looks for every related sample, identification for what a sample is. A knob the request sets itself keeps its value.",
+            "example": "hunt",
+            "in": "query",
+            "name": "preset",
+            "required": false,
+            "schema": {
+              "enum": [
+                "hunt",
+                "identification"
+              ],
+              "type": "string"
+            }
+          },
+          {
+            "description": "Match only among the samples the request names (a cross compare); no shortlist applies then.",
+            "in": "query",
+            "name": "sample_group_only",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "description": "How many corpus samples the exact matching stage looks at; 0 turns the shortlist off. Left out, the configured MINHASH_MATCHING_SHORTLIST_SIZE applies. Not an integer answers 400.",
+            "example": 100,
+            "in": "query",
+            "name": "shortlist_size",
+            "required": false,
+            "schema": {
+              "maximum": 9223372036854775807,
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/username"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/octet-stream": {
+              "schema": {
+                "description": "The raw bytes of the binary.",
+                "format": "binary",
+                "type": "string"
+              }
+            }
+          },
+          "description": "The binary to disassemble and match; it is not stored.",
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "data": "6761f0c2a4e1b93d2c0f8a17",
+                  "status": "successful"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            },
+            "description": "The job is scheduled: `data` is its job id."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            },
+            "description": "The request is refused: a malformed or repeated parameter, or a body that cannot be used. `data.message` says which."
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          }
+        },
+        "summary": "Schedule disassembly and matching of an unmapped binary (request body); matching parameters as for ``/matches/sample/{sample_id}``.",
+        "tags": [
+          "Query"
+        ],
+        "x-mcrit-client": "requestMatchesForUnmappedBinary",
+        "x-mcrit-job": true
+      }
+    },
+    "/query/binary/mapped/{base_address}": {
+      "post": {
+        "description": "Schedule disassembly and matching of a memory dump (request body) mapped at ``base_address``; matching parameters as for ``/matches/sample/{sample_id}``. Answers the job id.\n\nThis operation schedules a job. Its outcome is served by [GET /jobs/{job_id}/result](#getResultForJob) once the job has finished.",
+        "operationId": "requestMatchesForMappedBinary",
+        "parameters": [
+          {
+            "description": "The load address of the dump, as int(value, 0) reads it: 0x-prefixed hexadecimal or decimal.",
+            "example": "0x400000",
+            "in": "path",
+            "name": "base_address",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Skip band hashes that more samples share than this; 0 turns the cutoff off. Left out, the configured STORAGE_BAND_DF_CUTOFF applies. Not an integer answers 400.",
+            "in": "query",
+            "name": "band_df_cutoff",
+            "required": false,
+            "schema": {
+              "maximum": 9223372036854775807,
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "How many LSH bands two functions must share before they become a candidate match. Left out, the configured BAND_MATCHES_REQUIRED applies.",
+            "example": 2,
+            "in": "query",
+            "name": "band_matches_required",
+            "required": false,
+            "schema": {
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Ignore a stored result for these parameters and run the job again.",
+            "in": "query",
+            "name": "force_recalculation",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "description": "The minhash score a match needs, from 0 to 100; other values are clamped to that range.",
+            "example": 50,
+            "in": "query",
+            "name": "minhash_score",
+            "required": false,
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "description": "The minimum size of a function for PicHash matching. Left out, the configured PICHASH_SIZE applies.",
+            "in": "query",
+            "name": "pichash_size",
+            "required": false,
+            "schema": {
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "A bundle of knobs: hunt looks for every related sample, identification for what a sample is. A knob the request sets itself keeps its value.",
+            "example": "hunt",
+            "in": "query",
+            "name": "preset",
+            "required": false,
+            "schema": {
+              "enum": [
+                "hunt",
+                "identification"
+              ],
+              "type": "string"
+            }
+          },
+          {
+            "description": "Match only among the samples the request names (a cross compare); no shortlist applies then.",
+            "in": "query",
+            "name": "sample_group_only",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "description": "How many corpus samples the exact matching stage looks at; 0 turns the shortlist off. Left out, the configured MINHASH_MATCHING_SHORTLIST_SIZE applies. Not an integer answers 400.",
+            "example": 100,
+            "in": "query",
+            "name": "shortlist_size",
+            "required": false,
+            "schema": {
+              "maximum": 9223372036854775807,
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/username"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/octet-stream": {
+              "schema": {
+                "description": "The raw bytes of the binary.",
+                "format": "binary",
+                "type": "string"
+              }
+            }
+          },
+          "description": "The memory dump to disassemble and match, mapped at base_address; it is not stored.",
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "data": "6761f0c2a4e1b93d2c0f8a17",
+                  "status": "successful"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            },
+            "description": "The job is scheduled: `data` is its job id."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            },
+            "description": "The request is refused: a malformed or repeated parameter, or a body that cannot be used. `data.message` says which."
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          }
+        },
+        "summary": "Schedule disassembly and matching of a memory dump (request body) mapped at ``base_address``; matching parameters as for ``/matches/sample/{sample_id}``.",
+        "tags": [
+          "Query"
+        ],
+        "x-mcrit-client": "requestMatchesForMappedBinary",
+        "x-mcrit-job": true
+      }
+    },
+    "/query/function": {
+      "post": {
+        "description": "Match a single function (an SMDA report with one function, JSON body) synchronously; ``exclude_self_matches=true`` drops matches with the same sample; the other matching parameters as for ``/matches/sample/{sample_id}``. Answers the matching result.",
+        "operationId": "getMatchesForSmdaFunction",
+        "parameters": [
+          {
+            "description": "Skip band hashes that more samples share than this; 0 turns the cutoff off. Left out, the configured STORAGE_BAND_DF_CUTOFF applies. Not an integer answers 400.",
+            "in": "query",
+            "name": "band_df_cutoff",
+            "required": false,
+            "schema": {
+              "maximum": 9223372036854775807,
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "How many LSH bands two functions must share before they become a candidate match. Left out, the configured BAND_MATCHES_REQUIRED applies.",
+            "example": 2,
+            "in": "query",
+            "name": "band_matches_required",
+            "required": false,
+            "schema": {
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Drop the matches with the same sample when true.",
+            "in": "query",
+            "name": "exclude_self_matches",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "description": "Ignore a stored result for these parameters and run the job again.",
+            "in": "query",
+            "name": "force_recalculation",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "description": "The minhash score a match needs, from 0 to 100; other values are clamped to that range.",
+            "example": 50,
+            "in": "query",
+            "name": "minhash_score",
+            "required": false,
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "description": "The minimum size of a function for PicHash matching. Left out, the configured PICHASH_SIZE applies.",
+            "in": "query",
+            "name": "pichash_size",
+            "required": false,
+            "schema": {
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "A bundle of knobs: hunt looks for every related sample, identification for what a sample is. A knob the request sets itself keeps its value.",
+            "example": "hunt",
+            "in": "query",
+            "name": "preset",
+            "required": false,
+            "schema": {
+              "enum": [
+                "hunt",
+                "identification"
+              ],
+              "type": "string"
+            }
+          },
+          {
+            "description": "Match only among the samples the request names (a cross compare); no shortlist applies then.",
+            "in": "query",
+            "name": "sample_group_only",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "description": "How many corpus samples the exact matching stage looks at; 0 turns the shortlist off. Left out, the configured MINHASH_MATCHING_SHORTLIST_SIZE applies. Not an integer answers 400.",
+            "example": 100,
+            "in": "query",
+            "name": "shortlist_size",
+            "required": false,
+            "schema": {
+              "maximum": 9223372036854775807,
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/username"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "description": "An SMDA report holding one function.",
+                "type": "object"
+              }
+            }
+          },
+          "description": "The SMDA report of one function, matched synchronously.",
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            },
+            "description": "The answer; `data` holds the result."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            },
+            "description": "The request is refused: a malformed or repeated parameter, or a body that cannot be used. `data.message` says which."
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          }
+        },
+        "summary": "Match a single function (an SMDA report with one function, JSON body) synchronously; ``exclude_self_matches=true`` drops matches with the same sample; the other matching parameters as for ``/matches/sample/{sample_id}``.",
+        "tags": [
+          "Query"
+        ],
+        "x-mcrit-client": "getMatchesForSmdaFunction"
+      }
+    },
+    "/query/picblockhash/{picblockhash}": {
+      "get": {
+        "description": "The functions containing a basic block with the given picblockhash (16 hex digits) as (family_id, sample_id, function_id, offset) tuples.",
+        "operationId": "getMatchesForPicBlockHash",
+        "parameters": [
+          {
+            "description": "The PicBlockHash: 16 hex digits.",
+            "example": "0123456789abcdef",
+            "in": "path",
+            "name": "picblockhash",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/username"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            },
+            "description": "The answer; `data` holds the result."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            },
+            "description": "The request is refused: a malformed or repeated parameter, or a body that cannot be used. `data.message` says which."
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          }
+        },
+        "summary": "The functions containing a basic block with the given picblockhash (16 hex digits) as (family_id, sample_id, function_id, offset) tuples.",
+        "tags": [
+          "Query"
+        ],
+        "x-mcrit-client": "getMatchesForPicBlockHash"
+      }
+    },
+    "/query/picblockhash/{picblockhash}/summary": {
+      "get": {
+        "description": "Counts of families, samples and functions containing a basic block with the given picblockhash (16 hex digits).",
+        "operationId": "get_query_picblockhash_summary",
+        "parameters": [
+          {
+            "description": "The PicBlockHash: 16 hex digits.",
+            "example": "0123456789abcdef",
+            "in": "path",
+            "name": "picblockhash",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/username"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            },
+            "description": "The answer; `data` holds the result."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            },
+            "description": "The request is refused: a malformed or repeated parameter, or a body that cannot be used. `data.message` says which."
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          }
+        },
+        "summary": "Counts of families, samples and functions containing a basic block with the given picblockhash (16 hex digits).",
+        "tags": [
+          "Query"
+        ],
+        "x-mcrit-client": "getMatchesForPicBlockHash"
+      }
+    },
+    "/query/pichash/{pichash}": {
+      "get": {
+        "description": "The functions with the given pichash (16 hex digits) as (family_id, sample_id, function_id) tuples. Malformed hashes answer 400.",
+        "operationId": "getMatchesForPicHash",
+        "parameters": [
+          {
+            "description": "The PicHash: 16 hex digits.",
+            "example": "0123456789abcdef",
+            "in": "path",
+            "name": "pichash",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/username"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            },
+            "description": "The answer; `data` holds the result."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            },
+            "description": "The request is refused: a malformed or repeated parameter, or a body that cannot be used. `data.message` says which."
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          }
+        },
+        "summary": "The functions with the given pichash (16 hex digits) as (family_id, sample_id, function_id) tuples.",
+        "tags": [
+          "Query"
+        ],
+        "x-mcrit-client": "getMatchesForPicHash"
+      }
+    },
+    "/query/pichash/{pichash}/summary": {
+      "get": {
+        "description": "Counts of families, samples and functions with the given pichash (16 hex digits).",
+        "operationId": "get_query_pichash_summary",
+        "parameters": [
+          {
+            "description": "The PicHash: 16 hex digits.",
+            "example": "0123456789abcdef",
+            "in": "path",
+            "name": "pichash",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/username"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            },
+            "description": "The answer; `data` holds the result."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            },
+            "description": "The request is refused: a malformed or repeated parameter, or a body that cannot be used. `data.message` says which."
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          }
+        },
+        "summary": "Counts of families, samples and functions with the given pichash (16 hex digits).",
+        "tags": [
+          "Query"
+        ],
+        "x-mcrit-client": "getMatchesForPicHash"
+      }
+    },
+    "/rebuild_band_df_index": {
+      "get": {
+        "description": "Schedule a job that stores and indexes each band's posting-list length, so STORAGE_BAND_DF_CUTOFF can skip from the index. Answers the job id.\n\nThis operation schedules a job. Its outcome is served by [GET /jobs/{job_id}/result](#getResultForJob) once the job has finished.",
+        "operationId": "rebuildBandDfIndex",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/username"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "data": "6761f0c2a4e1b93d2c0f8a17",
+                  "status": "successful"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            },
+            "description": "The job is scheduled: `data` is its job id."
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/BrowserRefused"
+          }
+        },
+        "summary": "Schedule a job that stores and indexes each band's posting-list length, so STORAGE_BAND_DF_CUTOFF can skip from the index.",
+        "tags": [
+          "Maintenance"
+        ],
+        "x-mcrit-client": "rebuildBandDfIndex",
+        "x-mcrit-job": true
+      }
+    },
+    "/rebuild_function_range_index": {
+      "get": {
+        "description": "Schedule a job that rebuilds the function->sample range index two-stage matching needs. Answers the job id.\n\nThis operation schedules a job. Its outcome is served by [GET /jobs/{job_id}/result](#getResultForJob) once the job has finished.",
+        "operationId": "rebuildFunctionRangeIndex",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/username"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "data": "6761f0c2a4e1b93d2c0f8a17",
+                  "status": "successful"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            },
+            "description": "The job is scheduled: `data` is its job id."
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/BrowserRefused"
+          }
+        },
+        "summary": "Schedule a job that rebuilds the function->sample range index two-stage matching needs.",
+        "tags": [
+          "Maintenance"
+        ],
+        "x-mcrit-client": "rebuildFunctionRangeIndex",
+        "x-mcrit-job": true
+      }
+    },
+    "/rebuild_index": {
+      "get": {
+        "description": "Schedule a job that drops the band index and rebuilds it from the stored minhashes. Answers the job id.\n\nThis operation schedules a job. Its outcome is served by [GET /jobs/{job_id}/result](#getResultForJob) once the job has finished.",
+        "operationId": "rebuildIndex",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/username"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "data": "6761f0c2a4e1b93d2c0f8a17",
+                  "status": "successful"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            },
+            "description": "The job is scheduled: `data` is its job id."
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/BrowserRefused"
+          }
+        },
+        "summary": "Schedule a job that drops the band index and rebuilds it from the stored minhashes.",
+        "tags": [
+          "Maintenance"
+        ],
+        "x-mcrit-client": "rebuildIndex",
+        "x-mcrit-job": true
+      }
+    },
+    "/rebuild_picblockhash_index": {
+      "get": {
+        "description": "Schedule a job that rebuilds the inverted picblockhash index getUniqueBlocks reads. Answers the job id.\n\nThis operation schedules a job. Its outcome is served by [GET /jobs/{job_id}/result](#getResultForJob) once the job has finished.",
+        "operationId": "rebuildPicBlockHashIndex",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/username"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "data": "6761f0c2a4e1b93d2c0f8a17",
+                  "status": "successful"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            },
+            "description": "The job is scheduled: `data` is its job id."
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/BrowserRefused"
+          }
+        },
+        "summary": "Schedule a job that rebuilds the inverted picblockhash index getUniqueBlocks reads.",
+        "tags": [
+          "Maintenance"
+        ],
+        "x-mcrit-client": "rebuildPicBlockHashIndex",
+        "x-mcrit-job": true
+      }
+    },
+    "/recalculate_minhashes": {
+      "get": {
+        "description": "Schedule a job that drops every minhash and recalculates all of them. Answers the job id.\n\nThis operation schedules a job. Its outcome is served by [GET /jobs/{job_id}/result](#getResultForJob) once the job has finished.",
+        "operationId": "recalculateMinHashes",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/username"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "data": "6761f0c2a4e1b93d2c0f8a17",
+                  "status": "successful"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            },
+            "description": "The job is scheduled: `data` is its job id."
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/BrowserRefused"
+          }
+        },
+        "summary": "Schedule a job that drops every minhash and recalculates all of them.",
+        "tags": [
+          "Maintenance"
+        ],
+        "x-mcrit-client": "recalculateMinHashes",
+        "x-mcrit-job": true
+      }
+    },
+    "/recalculate_pichashes": {
+      "get": {
+        "description": "Schedule a job that recalculates the pichashes of every sample hashed with an older smda. Answers the job id.\n\nThis operation schedules a job. Its outcome is served by [GET /jobs/{job_id}/result](#getResultForJob) once the job has finished.",
+        "operationId": "recalculatePicHashes",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/username"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "data": "6761f0c2a4e1b93d2c0f8a17",
+                  "status": "successful"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            },
+            "description": "The job is scheduled: `data` is its job id."
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/BrowserRefused"
+          }
+        },
+        "summary": "Schedule a job that recalculates the pichashes of every sample hashed with an older smda.",
+        "tags": [
+          "Maintenance"
+        ],
+        "x-mcrit-client": "recalculatePicHashes",
+        "x-mcrit-job": true
+      }
+    },
+    "/recompute_family_stats": {
+      "post": {
+        "description": "Schedule a job that sets every family's sample, function and library counters from the collections, recreating missing family documents. Answers the job id.\n\nThis operation schedules a job. Its outcome is served by [GET /jobs/{job_id}/result](#getResultForJob) once the job has finished.",
+        "operationId": "recomputeFamilyStats",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/username"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "data": "6761f0c2a4e1b93d2c0f8a17",
+                  "status": "successful"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            },
+            "description": "The job is scheduled: `data` is its job id."
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          }
+        },
+        "summary": "Schedule a job that sets every family's sample, function and library counters from the collections, recreating missing family documents.",
+        "tags": [
+          "Maintenance"
+        ],
+        "x-mcrit-client": "recomputeFamilyStats",
+        "x-mcrit-job": true
+      }
+    },
+    "/repair_minhashes": {
+      "post": {
+        "description": "Schedule a job that rehashes only the samples whose minhashes an older smda escaper produced (see ``num_samples_with_stale_minhashes`` in the status). Answers the job id.\n\nThis operation schedules a job. Its outcome is served by [GET /jobs/{job_id}/result](#getResultForJob) once the job has finished.",
+        "operationId": "repairMinHashes",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/username"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "data": "6761f0c2a4e1b93d2c0f8a17",
+                  "status": "successful"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            },
+            "description": "The job is scheduled: `data` is its job id."
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          }
+        },
+        "summary": "Schedule a job that rehashes only the samples whose minhashes an older smda escaper produced (see ``num_samples_with_stale_minhashes`` in the status).",
+        "tags": [
+          "Maintenance"
+        ],
+        "x-mcrit-client": "repairMinHashes",
+        "x-mcrit-job": true
+      }
+    },
+    "/respawn": {
+      "post": {
+        "description": "Drop the whole database and set up a fresh, empty instance.",
+        "operationId": "respawn",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/username"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            },
+            "description": "The answer; `data` holds the result."
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          }
+        },
+        "summary": "Drop the whole database and set up a fresh, empty instance.",
+        "tags": [
+          "Maintenance"
+        ],
+        "x-mcrit-client": "respawn"
+      }
+    },
+    "/results/{result_id}": {
+      "get": {
+        "description": "The result stored under a 24 hex digit result id; ``compact=true`` strips the per-function matches.",
+        "operationId": "getResult",
+        "parameters": [
+          {
+            "description": "The result id: 24 hex digits.",
+            "example": "6761f0c2a4e1b93d2c0f8a18",
+            "in": "path",
+            "name": "result_id",
+            "required": true,
+            "schema": {
+              "pattern": "^[0-9a-fA-F]{24}$",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Strip the per-function matches from the result when true.",
+            "in": "query",
+            "name": "compact",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/username"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            },
+            "description": "The answer; `data` holds the result."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            },
+            "description": "The request is refused: a malformed or repeated parameter, or a body that cannot be used. `data.message` says which."
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            },
+            "description": "The id is unknown."
+          }
+        },
+        "summary": "The result stored under a 24 hex digit result id; ``compact=true`` strips the per-function matches.",
+        "tags": [
+          "Results"
+        ],
+        "x-mcrit-client": "getResult"
+      }
+    },
+    "/results/{result_id}/job": {
+      "get": {
+        "description": "The job that produced the result with the given id.",
+        "operationId": "getJobForResult",
+        "parameters": [
+          {
+            "description": "The result id: 24 hex digits.",
+            "example": "6761f0c2a4e1b93d2c0f8a18",
+            "in": "path",
+            "name": "result_id",
+            "required": true,
+            "schema": {
+              "pattern": "^[0-9a-fA-F]{24}$",
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/username"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            },
+            "description": "The answer; `data` holds the result."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            },
+            "description": "The request is refused: a malformed or repeated parameter, or a body that cannot be used. `data.message` says which."
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            },
+            "description": "The id is unknown."
+          }
+        },
+        "summary": "The job that produced the result with the given id.",
+        "tags": [
+          "Results"
+        ],
+        "x-mcrit-client": "getJobForResult"
+      }
+    },
+    "/samples": {
+      "get": {
+        "description": "All samples keyed by id; optional ``start`` (first sample id) and ``limit``.",
+        "operationId": "getSamples",
+        "parameters": [
+          {
+            "description": "Samples per page; 0, or left out, answers all of them.",
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Position in the listing to start from; 0, or left out, is the first sample.",
+            "in": "query",
+            "name": "start",
+            "required": false,
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/username"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            },
+            "description": "The answer; `data` holds the result."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            },
+            "description": "The request is refused: a malformed or repeated parameter, or a body that cannot be used. `data.message` says which."
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          }
+        },
+        "summary": "All samples keyed by id; optional ``start`` (first sample id) and ``limit``.",
+        "tags": [
+          "Samples"
+        ],
+        "x-mcrit-client": "getSamples"
+      },
+      "post": {
+        "description": "Submit a disassembled SMDA report (JSON body) as a new sample. Answers the sample entry and, when hashing was scheduled, the ``job_id`` of the minhash job; an already known sha256 answers the existing entry with ``existed``.",
+        "operationId": "addReport",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/username"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "description": "An SMDA disassembly report as smda writes it. A report smda refuses answers 400.",
+                "type": "object"
+              }
+            }
+          },
+          "description": "The SMDA report of the sample to submit.",
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            },
+            "description": "The answer; `data` holds the result."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            },
+            "description": "The request is refused: a malformed or repeated parameter, or a body that cannot be used. `data.message` says which."
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          }
+        },
+        "summary": "Submit a disassembled SMDA report (JSON body) as a new sample.",
+        "tags": [
+          "Samples"
+        ],
+        "x-mcrit-client": "addReport"
+      }
+    },
+    "/samples/binary": {
+      "post": {
+        "description": "Submit a raw binary (request body) for disassembly and insertion. Query parameters: ``filename``, ``family``, ``version``, ``is_dump``, ``base_addr`` (hex) and ``bitness`` (32/64) for memory dumps. Answers the job id of the disassembly job.\n\nThis operation schedules a job. Its outcome is served by [GET /jobs/{job_id}/result](#getResultForJob) once the job has finished.",
+        "operationId": "addBinarySample",
+        "parameters": [
+          {
+            "description": "The load address of a memory dump, in hexadecimal.",
+            "in": "query",
+            "name": "base_addr",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "The bitness of a memory dump: 32 or 64.",
+            "in": "query",
+            "name": "bitness",
+            "required": false,
+            "schema": {
+              "enum": [
+                32,
+                64
+              ],
+              "type": "integer"
+            }
+          },
+          {
+            "description": "The family the sample is filed under: at most 64 characters, no control characters.",
+            "in": "query",
+            "name": "family",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "The file name of the binary: at most 255 characters, no control characters.",
+            "in": "query",
+            "name": "filename",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Whether the binary is a memory dump: true, 1, false or 0.",
+            "in": "query",
+            "name": "is_dump",
+            "required": false,
+            "schema": {
+              "enum": [
+                "True",
+                "true",
+                "1",
+                "False",
+                "false",
+                "0"
+              ],
+              "type": "string"
+            }
+          },
+          {
+            "description": "The version the sample is recorded with: at most 64 characters, no control characters.",
+            "in": "query",
+            "name": "version",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/username"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/octet-stream": {
+              "schema": {
+                "description": "The raw bytes of the binary.",
+                "format": "binary",
+                "type": "string"
+              }
+            }
+          },
+          "description": "The binary to disassemble and store; its metadata goes in the query.",
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "data": "6761f0c2a4e1b93d2c0f8a17",
+                  "status": "successful"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            },
+            "description": "The job is scheduled: `data` is its job id."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            },
+            "description": "The request is refused: a malformed or repeated parameter, or a body that cannot be used. `data.message` says which."
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            },
+            "description": "The request conflicts with the state of the instance; `data.message` says why."
+          }
+        },
+        "summary": "Submit a raw binary (request body) for disassembly and insertion.",
+        "tags": [
+          "Samples"
+        ],
+        "x-mcrit-client": "addBinarySample",
+        "x-mcrit-job": true
+      }
+    },
+    "/samples/ids": {
+      "post": {
+        "description": "The samples with the comma-separated ids in the body, keyed by sample id; negative ids resolve against query samples, and ids that are not found are left out.",
+        "operationId": "getSamplesByIds",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/username"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "text/plain": {
+              "example": "812,813",
+              "schema": {
+                "description": "Comma-separated sample ids; negative ids resolve against query samples.",
+                "pattern": "^-?\\d+(?:\\s*,\\s*-?\\d+)*$",
+                "type": "string"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            },
+            "description": "The answer; `data` holds the result."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            },
+            "description": "The request is refused: a malformed or repeated parameter, or a body that cannot be used. `data.message` says which."
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          }
+        },
+        "summary": "The samples with the comma-separated ids in the body, keyed by sample id; negative ids resolve against query samples, and ids that are not found are left out.",
+        "tags": [
+          "Samples"
+        ],
+        "x-mcrit-client": "getSamplesByIds"
+      }
+    },
+    "/samples/sha256/{sample_sha256}": {
+      "get": {
+        "description": "One sample by its sha256. Malformed hashes answer 400, unknown ones 404.",
+        "operationId": "getSampleBySha256",
+        "parameters": [
+          {
+            "description": "The sha256 of the sample: 64 hex digits.",
+            "example": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "in": "path",
+            "name": "sample_sha256",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/username"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            },
+            "description": "The answer; `data` holds the result."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            },
+            "description": "The request is refused: a malformed or repeated parameter, or a body that cannot be used. `data.message` says which."
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            },
+            "description": "The id is unknown."
+          }
+        },
+        "summary": "One sample by its sha256.",
+        "tags": [
+          "Samples"
+        ],
+        "x-mcrit-client": "getSampleBySha256"
+      }
+    },
+    "/samples/{sample_id}": {
+      "delete": {
+        "description": "Delete a sample and its functions, minhashes and band entries; a family left without samples is removed as well. An unknown sample id answers 404.",
+        "operationId": "deleteSample",
+        "parameters": [
+          {
+            "description": "The sample id.",
+            "example": 812,
+            "in": "path",
+            "name": "sample_id",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/username"
+          }
+        ],
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            },
+            "description": "Accepted: the change or the job is queued; `data` says which."
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            },
+            "description": "The id is unknown."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            },
+            "description": "Temporarily unavailable: retry later, as the Retry-After header says."
+          }
+        },
+        "summary": "Delete a sample and its functions, minhashes and band entries; a family left without samples is removed as well.",
+        "tags": [
+          "Samples"
+        ],
+        "x-mcrit-client": "deleteSample"
+      },
+      "get": {
+        "description": "One sample by id. Unknown ids answer 404.",
+        "operationId": "getSampleById",
+        "parameters": [
+          {
+            "description": "The sample id.",
+            "example": 812,
+            "in": "path",
+            "name": "sample_id",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/username"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            },
+            "description": "The answer; `data` holds the result."
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            },
+            "description": "The id is unknown."
+          }
+        },
+        "summary": "One sample by id.",
+        "tags": [
+          "Samples"
+        ],
+        "x-mcrit-client": "getSampleById"
+      },
+      "put": {
+        "description": "Modify a sample; JSON body with ``family_name``, ``version``, ``component`` (1-64 printable chars) and/or ``is_library``. Answers 202 on success, 400 for a malformed body.",
+        "operationId": "modifySample",
+        "parameters": [
+          {
+            "description": "The sample id.",
+            "example": 812,
+            "in": "path",
+            "name": "sample_id",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/username"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "example": {
+                "family_name": "win.emotet",
+                "version": "2.1"
+              },
+              "schema": {
+                "properties": {
+                  "component": {
+                    "pattern": "^[ -~]{0,64}$",
+                    "type": "string"
+                  },
+                  "family_name": {
+                    "pattern": "^(?![\\-_.])(?!.*[\\-_.]{2})(?!.*[\\-_.]$)[a-zA-Z0-9._\\-]{0,64}$",
+                    "type": "string"
+                  },
+                  "is_library": {
+                    "anyOf": [
+                      {
+                        "type": "boolean"
+                      },
+                      {
+                        "enum": [
+                          "True",
+                          "False",
+                          "true",
+                          "false",
+                          "0",
+                          "1"
+                        ],
+                        "type": "string"
+                      },
+                      {
+                        "enum": [
+                          0,
+                          1
+                        ],
+                        "type": "integer"
+                      }
+                    ],
+                    "description": "A boolean. The server also reads the strings True, False, true, false, 0 and 1, and the integers 0 and 1, as booleans."
+                  },
+                  "version": {
+                    "pattern": "^[ -~]{0,64}$",
+                    "type": "string"
+                  }
+                },
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            },
+            "description": "Accepted: the change or the job is queued; `data` says which."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            },
+            "description": "The request is refused: a malformed or repeated parameter, or a body that cannot be used. `data.message` says which."
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          }
+        },
+        "summary": "Modify a sample; JSON body with ``family_name``, ``version``, ``component`` (1-64 printable chars) and/or ``is_library``.",
+        "tags": [
+          "Samples"
+        ],
+        "x-mcrit-client": "modifySample"
+      }
+    },
+    "/samples/{sample_id}/binary": {
+      "get": {
+        "description": "The raw binary the sample was submitted as, when STORAGE_KEEP_SUBMITTED_BINARIES kept it\nand STORAGE_SERVE_SUBMITTED_BINARIES allows handing it out (#95).",
+        "operationId": "getSampleBinary",
+        "parameters": [
+          {
+            "description": "The sample id.",
+            "example": 812,
+            "in": "path",
+            "name": "sample_id",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/username"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/octet-stream": {
+                "schema": {
+                  "description": "The raw bytes of the binary.",
+                  "format": "binary",
+                  "type": "string"
+                }
+              }
+            },
+            "description": "The raw binary the sample was submitted as."
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            },
+            "description": "The server refuses the request; `data.message` says why."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            },
+            "description": "The id is unknown."
+          }
+        },
+        "summary": "The raw binary the sample was submitted as, when STORAGE_KEEP_SUBMITTED_BINARIES kept it\nand STORAGE_SERVE_SUBMITTED_BINARIES allows handing it out (#95).",
+        "tags": [
+          "Samples"
+        ],
+        "x-mcrit-client": "getSampleBinary"
+      }
+    },
+    "/samples/{sample_id}/functions": {
+      "get": {
+        "description": "All functions of a sample keyed by function id. Unknown sample ids answer 404.",
+        "operationId": "getFunctionsBySampleId",
+        "parameters": [
+          {
+            "description": "The sample id.",
+            "example": 812,
+            "in": "path",
+            "name": "sample_id",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/username"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            },
+            "description": "The answer; `data` holds the result."
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            },
+            "description": "The id is unknown."
+          }
+        },
+        "summary": "All functions of a sample keyed by function id.",
+        "tags": [
+          "Samples"
+        ],
+        "x-mcrit-client": "getFunctionsBySampleId"
+      }
+    },
+    "/samples/{sample_id}/functions/{function_id}": {
+      "get": {
+        "description": "One function of a sample by ids. Unknown ids answer 404.",
+        "operationId": "get_samples_functions",
+        "parameters": [
+          {
+            "description": "The sample id.",
+            "example": 812,
+            "in": "path",
+            "name": "sample_id",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "description": "The function id.",
+            "example": 10001,
+            "in": "path",
+            "name": "function_id",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/username"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            },
+            "description": "The answer; `data` holds the result."
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            },
+            "description": "The id is unknown."
+          }
+        },
+        "summary": "One function of a sample by ids.",
+        "tags": [
+          "Samples"
+        ]
+      }
+    },
+    "/samples/{sample_id}/smda": {
+      "get": {
+        "description": "The SMDA report the sample was submitted as, rebuilt from storage (#94). Answers ``smda_report`` with ``complete``, ``incomplete_reasons`` and ``num_functions_without_disassembly`` (see RebuiltSmdaReport for the reasons). Unknown ids answer 404; while the server process is rebuilding another report it answers 503 with a Retry-After.",
+        "operationId": "getSmdaReportForSample",
+        "parameters": [
+          {
+            "description": "The sample id.",
+            "example": 812,
+            "in": "path",
+            "name": "sample_id",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/username"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            },
+            "description": "The answer; `data` holds the result."
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            },
+            "description": "The id is unknown."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            },
+            "description": "Temporarily unavailable: retry later, as the Retry-After header says."
+          }
+        },
+        "summary": "The SMDA report the sample was submitted as, rebuilt from storage (#94).",
+        "tags": [
+          "Samples"
+        ],
+        "x-mcrit-client": "getSmdaReportForSample"
+      }
+    },
+    "/search/families": {
+      "get": {
+        "description": "Search families by name. Query parameters: ``query`` (search term, e.g. ``name:?emotet``), ``sort_by``, ``is_ascending`` (default true), ``limit``, ``cursor`` (forward/backward cursor of a previous page). Answers ``search_results`` keyed by id, a ``cursor`` pair and an ``id_match`` when the term is an id. A field/operator combination the backend cannot serve, a value the field cannot hold, an unusable cursor or a query the parser cannot take apart answers 400.",
+        "operationId": "searchFamilies",
+        "parameters": [
+          {
+            "description": "The cursor of the previous page, forward or backward, as the answer gave it.",
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Ascending when true, the default; descending when false.",
+            "in": "query",
+            "name": "is_ascending",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "description": "Results per page.",
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Required: the search term, for example name:?emotet.",
+            "example": "name:?emotet",
+            "in": "query",
+            "name": "query",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "The field to sort the results by.",
+            "in": "query",
+            "name": "sort_by",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/username"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            },
+            "description": "The answer; `data` holds the result."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            },
+            "description": "The request is refused: a malformed or repeated parameter, or a body that cannot be used. `data.message` says which."
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          }
+        },
+        "summary": "Search families by name.",
+        "tags": [
+          "Search"
+        ],
+        "x-mcrit-client": "searchFamilies"
+      }
+    },
+    "/search/functions": {
+      "get": {
+        "description": "Search functions by name (``pichash:``, ``offset:`` and the id/count fields support comparison operators); parameters and answer as for ``/search/families``.",
+        "operationId": "searchFunctions",
+        "parameters": [
+          {
+            "description": "The cursor of the previous page, forward or backward, as the answer gave it.",
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Ascending when true, the default; descending when false.",
+            "in": "query",
+            "name": "is_ascending",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "description": "Results per page.",
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Required: the search term, for example pichash:0123456789abcdef.",
+            "example": "name:?emotet",
+            "in": "query",
+            "name": "query",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "The field to sort the results by.",
+            "in": "query",
+            "name": "sort_by",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/username"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            },
+            "description": "The answer; `data` holds the result."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            },
+            "description": "The request is refused: a malformed or repeated parameter, or a body that cannot be used. `data.message` says which."
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          }
+        },
+        "summary": "Search functions by name (``pichash:``, ``offset:`` and the id/count fields support comparison operators); parameters and answer as for ``/search/families``.",
+        "tags": [
+          "Search"
+        ],
+        "x-mcrit-client": "searchFunctions"
+      }
+    },
+    "/search/samples": {
+      "get": {
+        "description": "Search samples by filename, family, component, version or sha256 (3+ chars); parameters and answer as for ``/search/families``.",
+        "operationId": "searchSamples",
+        "parameters": [
+          {
+            "description": "The cursor of the previous page, forward or backward, as the answer gave it.",
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Ascending when true, the default; descending when false.",
+            "in": "query",
+            "name": "is_ascending",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "description": "Results per page.",
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Required: the search term, for example a file name or a sha256 prefix of 3 or more characters.",
+            "example": "name:?emotet",
+            "in": "query",
+            "name": "query",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "The field to sort the results by.",
+            "in": "query",
+            "name": "sort_by",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/username"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            },
+            "description": "The answer; `data` holds the result."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            },
+            "description": "The request is refused: a malformed or repeated parameter, or a body that cannot be used. `data.message` says which."
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          }
+        },
+        "summary": "Search samples by filename, family, component, version or sha256 (3+ chars); parameters and answer as for ``/search/families``.",
+        "tags": [
+          "Search"
+        ],
+        "x-mcrit-client": "searchSamples"
+      }
+    },
+    "/status": {
+      "get": {
+        "description": "Status and statistics of the instance: database state and timestamp, storage type, number of bands, samples, families, functions and (with ``with_pichash=true``, expensive) unique pichashes, the smda version and escaper fingerprint the instance hashes with.",
+        "operationId": "getStatus",
+        "parameters": [
+          {
+            "description": "Also count the unique pichashes, which is expensive on a large corpus, when true.",
+            "in": "query",
+            "name": "with_pichash",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/username"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            },
+            "description": "The answer; `data` holds the result."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            },
+            "description": "The request is refused: a malformed or repeated parameter, or a body that cannot be used. `data.message` says which."
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          }
+        },
+        "summary": "Status and statistics of the instance: database state and timestamp, storage type, number of bands, samples, families, functions and (with ``with_pichash=true``, expensive) unique pichashes, the smda version and escaper fingerprint the instance hashes with.",
+        "tags": [
+          "Status"
+        ],
+        "x-mcrit-client": "getStatus"
+      }
+    },
+    "/uniqueblocks/family/{family_id}": {
+      "get": {
+        "description": "Schedule a job that finds the basic blocks unique to the family's samples; ``covers_required`` (k of the k-of-n cover), ``min_instructions`` (drop shorter blocks) and the opt-in ``gentle_length_score``, ``max_blocks_per_function`` and ``demote_generic_blocks``. Answers the job id.\n\nThis operation schedules a job. Its outcome is served by [GET /jobs/{job_id}/result](#getResultForJob) once the job has finished.",
+        "operationId": "requestUniqueBlocksForFamily",
+        "parameters": [
+          {
+            "description": "The family id.",
+            "example": 7,
+            "in": "path",
+            "name": "family_id",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "description": "k of the k-of-n cover: every sample must be reached by this many of the selected blocks.",
+            "in": "query",
+            "name": "covers_required",
+            "required": false,
+            "schema": {
+              "minimum": 1,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Opt-in, off by default: demote generic blocks in the cover (#283).",
+            "in": "query",
+            "name": "demote_generic_blocks",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "description": "Opt-in, off by default: a gentler length score for the blocks (#283).",
+            "in": "query",
+            "name": "gentle_length_score",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "description": "Opt-in cap on the blocks one function contributes; 0, or left out, is no cap (#283).",
+            "in": "query",
+            "name": "max_blocks_per_function",
+            "required": false,
+            "schema": {
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Blocks with fewer instructions than this are dropped before the cover is chosen.",
+            "in": "query",
+            "name": "min_instructions",
+            "required": false,
+            "schema": {
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/username"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "data": "6761f0c2a4e1b93d2c0f8a17",
+                  "status": "successful"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            },
+            "description": "The job is scheduled: `data` is its job id."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            },
+            "description": "The request is refused: a malformed or repeated parameter, or a body that cannot be used. `data.message` says which."
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/BrowserRefused"
+          }
+        },
+        "summary": "Schedule a job that finds the basic blocks unique to the family's samples; ``covers_required`` (k of the k-of-n cover), ``min_instructions`` (drop shorter blocks) and the opt-in ``gentle_length_score``, ``max_blocks_per_function`` and ``demote_generic_blocks``.",
+        "tags": [
+          "Blocks"
+        ],
+        "x-mcrit-client": "requestUniqueBlocksForFamily",
+        "x-mcrit-job": true
+      },
+      "post": {
+        "description": "As GET, with a JSON body ``{\"exclude_picblockhashes\": [...]}``: blocks with these hashes are left out of the cover (#283). Answers the job id.\n\nThis operation schedules a job. Its outcome is served by [GET /jobs/{job_id}/result](#getResultForJob) once the job has finished.",
+        "operationId": "post_uniqueblocks_family",
+        "parameters": [
+          {
+            "description": "The family id.",
+            "example": 7,
+            "in": "path",
+            "name": "family_id",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "description": "k of the k-of-n cover: every sample must be reached by this many of the selected blocks.",
+            "in": "query",
+            "name": "covers_required",
+            "required": false,
+            "schema": {
+              "minimum": 1,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Opt-in, off by default: demote generic blocks in the cover (#283).",
+            "in": "query",
+            "name": "demote_generic_blocks",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "description": "Opt-in, off by default: a gentler length score for the blocks (#283).",
+            "in": "query",
+            "name": "gentle_length_score",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "description": "Opt-in cap on the blocks one function contributes; 0, or left out, is no cap (#283).",
+            "in": "query",
+            "name": "max_blocks_per_function",
+            "required": false,
+            "schema": {
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Blocks with fewer instructions than this are dropped before the cover is chosen.",
+            "in": "query",
+            "name": "min_instructions",
+            "required": false,
+            "schema": {
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/username"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "exclude_picblockhashes": {
+                    "description": "PicBlockHashes to leave out of the cover, each as parseBlockHash reads it (16 hex digits).",
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  }
+                },
+                "required": [
+                  "exclude_picblockhashes"
+                ],
+                "type": "object"
+              }
+            }
+          },
+          "description": "The negative set, optional.",
+          "required": false
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "data": "6761f0c2a4e1b93d2c0f8a17",
+                  "status": "successful"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            },
+            "description": "The job is scheduled: `data` is its job id."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            },
+            "description": "The request is refused: a malformed or repeated parameter, or a body that cannot be used. `data.message` says which."
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          }
+        },
+        "summary": "As GET, with a JSON body ``{\"exclude_picblockhashes\": [...]}``: blocks with these hashes are left out of the cover (#283).",
+        "tags": [
+          "Blocks"
+        ],
+        "x-mcrit-client": "requestUniqueBlocksForFamily",
+        "x-mcrit-job": true
+      }
+    },
+    "/uniqueblocks/samples/{comma_separated_sample_ids}": {
+      "get": {
+        "description": "Schedule a job that finds the basic blocks unique to the comma separated sample ids; parameters as for ``/uniqueblocks/family/{family_id}``. Answers the job id.\n\nThis operation schedules a job. Its outcome is served by [GET /jobs/{job_id}/result](#getResultForJob) once the job has finished.",
+        "operationId": "requestUniqueBlocksForSamples",
+        "parameters": [
+          {
+            "description": "Comma-separated sample ids.",
+            "example": "812,813",
+            "in": "path",
+            "name": "comma_separated_sample_ids",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "k of the k-of-n cover: every sample must be reached by this many of the selected blocks.",
+            "in": "query",
+            "name": "covers_required",
+            "required": false,
+            "schema": {
+              "minimum": 1,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Opt-in, off by default: demote generic blocks in the cover (#283).",
+            "in": "query",
+            "name": "demote_generic_blocks",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "description": "Opt-in, off by default: a gentler length score for the blocks (#283).",
+            "in": "query",
+            "name": "gentle_length_score",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "description": "Opt-in cap on the blocks one function contributes; 0, or left out, is no cap (#283).",
+            "in": "query",
+            "name": "max_blocks_per_function",
+            "required": false,
+            "schema": {
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Blocks with fewer instructions than this are dropped before the cover is chosen.",
+            "in": "query",
+            "name": "min_instructions",
+            "required": false,
+            "schema": {
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/username"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "data": "6761f0c2a4e1b93d2c0f8a17",
+                  "status": "successful"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            },
+            "description": "The job is scheduled: `data` is its job id."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            },
+            "description": "The request is refused: a malformed or repeated parameter, or a body that cannot be used. `data.message` says which."
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/BrowserRefused"
+          }
+        },
+        "summary": "Schedule a job that finds the basic blocks unique to the comma separated sample ids; parameters as for ``/uniqueblocks/family/{family_id}``.",
+        "tags": [
+          "Blocks"
+        ],
+        "x-mcrit-client": "requestUniqueBlocksForSamples",
+        "x-mcrit-job": true
+      },
+      "post": {
+        "description": "As GET, with a JSON body ``{\"exclude_picblockhashes\": [...]}``: blocks with these hashes are left out of the cover (#283). Answers the job id.\n\nThis operation schedules a job. Its outcome is served by [GET /jobs/{job_id}/result](#getResultForJob) once the job has finished.",
+        "operationId": "post_uniqueblocks_samples",
+        "parameters": [
+          {
+            "description": "Comma-separated sample ids.",
+            "example": "812,813",
+            "in": "path",
+            "name": "comma_separated_sample_ids",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "k of the k-of-n cover: every sample must be reached by this many of the selected blocks.",
+            "in": "query",
+            "name": "covers_required",
+            "required": false,
+            "schema": {
+              "minimum": 1,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Opt-in, off by default: demote generic blocks in the cover (#283).",
+            "in": "query",
+            "name": "demote_generic_blocks",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "description": "Opt-in, off by default: a gentler length score for the blocks (#283).",
+            "in": "query",
+            "name": "gentle_length_score",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "description": "Opt-in cap on the blocks one function contributes; 0, or left out, is no cap (#283).",
+            "in": "query",
+            "name": "max_blocks_per_function",
+            "required": false,
+            "schema": {
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Blocks with fewer instructions than this are dropped before the cover is chosen.",
+            "in": "query",
+            "name": "min_instructions",
+            "required": false,
+            "schema": {
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/username"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "exclude_picblockhashes": {
+                    "description": "PicBlockHashes to leave out of the cover, each as parseBlockHash reads it (16 hex digits).",
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  }
+                },
+                "required": [
+                  "exclude_picblockhashes"
+                ],
+                "type": "object"
+              }
+            }
+          },
+          "description": "The negative set, optional.",
+          "required": false
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "data": "6761f0c2a4e1b93d2c0f8a17",
+                  "status": "successful"
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            },
+            "description": "The job is scheduled: `data` is its job id."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            },
+            "description": "The request is refused: a malformed or repeated parameter, or a body that cannot be used. `data.message` says which."
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          }
+        },
+        "summary": "As GET, with a JSON body ``{\"exclude_picblockhashes\": [...]}``: blocks with these hashes are left out of the cover (#283).",
+        "tags": [
+          "Blocks"
+        ],
+        "x-mcrit-client": "requestUniqueBlocksForSamples",
+        "x-mcrit-job": true
+      }
+    },
+    "/version": {
+      "get": {
+        "description": "The version of the running mcrit server.",
+        "operationId": "getVersion",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/username"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            },
+            "description": "The answer; `data` holds the result."
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          }
+        },
+        "summary": "The version of the running mcrit server.",
+        "tags": [
+          "Status"
+        ],
+        "x-mcrit-client": "getVersion"
+      }
+    }
+  },
+  "security": [
+    {
+      "apitoken": []
+    }
+  ],
+  "servers": [
+    {
+      "url": "/"
+    }
+  ],
+  "tags": [
+    {
+      "description": "Welcome, version, configuration and statistics of the instance, and this API description.",
+      "name": "Status",
+      "summary": "Welcome, version, configuration and statistics of the instance, and this API description"
+    },
+    {
+      "description": "Submit, read, modify and delete samples, and read their functions, SMDA reports and binaries.",
+      "name": "Samples",
+      "summary": "Submit, read, modify and delete samples, and read their functions, SMDA reports and binaries"
+    },
+    {
+      "description": "Families of samples: lookup, renaming, the library flag and actors, and deletion.",
+      "name": "Families",
+      "summary": "Families of samples: lookup, renaming, the library flag and actors, and deletion"
+    },
+    {
+      "description": "Functions by id: lookup, renaming and batch lookups.",
+      "name": "Functions",
+      "summary": "Functions by id: lookup, renaming and batch lookups"
+    },
+    {
+      "description": "Schedule matching jobs of stored samples, and compare two functions directly.",
+      "name": "Matching",
+      "summary": "Schedule matching jobs of stored samples, and compare two functions directly"
+    },
+    {
+      "description": "Matching of reports and binaries that are not stored, and lookups by PicHash or PicBlockHash.",
+      "name": "Query",
+      "parent": "Matching",
+      "summary": "Matching of reports and binaries that are not stored, and lookups by PicHash or PicBlockHash"
+    },
+    {
+      "description": "The job queue: listing, counting, deleting and rerunning jobs.",
+      "name": "Jobs",
+      "summary": "The job queue: listing, counting, deleting and rerunning jobs"
+    },
+    {
+      "description": "The results of finished jobs, by job id or by result id.",
+      "name": "Results",
+      "parent": "Jobs",
+      "summary": "The results of finished jobs, by job id or by result id"
+    },
+    {
+      "description": "Search families, samples and functions with the query syntax, one page at a time.",
+      "name": "Search",
+      "summary": "Search families, samples and functions with the query syntax, one page at a time"
+    },
+    {
+      "description": "Basic blocks unique to a set of samples or to a family, computed as jobs.",
+      "name": "Blocks",
+      "summary": "Basic blocks unique to a set of samples or to a family, computed as jobs"
+    },
+    {
+      "description": "Export the whole instance or selected samples, and import an export.",
+      "name": "Import & export",
+      "summary": "Export the whole instance or selected samples, and import an export"
+    },
+    {
+      "description": "Index rebuilds, recalculations, orphan sweeps and the reset of the instance.",
+      "name": "Maintenance",
+      "summary": "Index rebuilds, recalculations, orphan sweeps and the reset of the instance"
+    }
+  ]
+}
