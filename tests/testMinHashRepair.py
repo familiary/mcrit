@@ -17,6 +17,7 @@ from mcrit.config.MinHashConfig import MinHashConfig
 from mcrit.config.QueueConfig import QueueConfig
 from mcrit.config.StorageConfig import StorageConfig
 from mcrit.index.MinHashIndex import MinHashIndex
+from mcrit.minhash.EscaperFingerprint import getCompatibilityThresholdsByArchitecture
 from mcrit.minhash.MinHasher import MINHASH_SHINGLER_REVISION
 from mcrit.queue.QueueFactory import QueueFactory
 from mcrit.server.StatusResource import StatusResource
@@ -50,7 +51,9 @@ class SelectiveMinHashRepair(unittest.TestCase):
         storage = index.getStorage()
         self.assertGreater(len(self._hashed_function_ids(index, sample_entry.sample_id)), 0)
         self.assertEqual([], storage.getSamplesWithStaleMinHashes(Worker.getMinHashCompatibilityThreshold()))
-        self.assertEqual(0, index.getStatus(with_pichash=False)["status"]["num_samples_with_stale_minhashes"])
+        status = index.getStatus(with_pichash=False)["status"]
+        self.assertEqual(0, status["num_samples_with_stale_minhashes"])
+        self.assertEqual(getCompatibilityThresholdsByArchitecture(status["minhash_compatibility_threshold"]), status["minhash_compatibility_by_architecture"])
         report = index.getResultForJob(index.repairMinHashes(force_recalculation=True))
         self.assertEqual(0, report["num_samples_stale"])
         self.assertEqual(0, report["num_samples_repaired"])
@@ -244,6 +247,87 @@ class ShinglerRevisionRepairMongo(ShinglerRevisionRepair):
 
     def _set_revision(self, storage, sample_id, revision):
         storage._database.samples.update_one({"sample_id": sample_id}, {"$set": {"minhash_shingler_revision": revision}})
+
+
+class ArchitectureThresholds(unittest.TestCase):
+    """#345: smda 5.0.2 raised its one escaper threshold for an ARM change, so the samples of the
+    other architectures that an older smda hashed stay current, and ARM ones do not"""
+
+    def _storage(self, storage_config=None):
+        storage = MinHashIndex(config if storage_config is None else storage_config).getStorage()
+        sample_ids = {}
+        for architecture, sha256 in (("intel", "ab" * 32), ("arm", "cd" * 32)):
+            report = SmdaReport.fromFile(EXAMPLE_REPORT)
+            assert report is not None
+            report.sha256 = sha256
+            sample_ids[architecture] = storage.addSmdaReport(report).sample_id
+        # no ARM fixture to store: the Intel report, filed under ARM afterwards
+        self._set_architecture(storage, sample_ids["arm"], "arm")
+        storage.setMinHashVersionForSamples("4.11.0")
+        return storage, sample_ids
+
+    def _set_architecture(self, storage, sample_id, architecture):
+        storage._samples[sample_id].architecture = architecture
+
+    def _set_pending(self, storage, sample_id, smda_version):
+        storage._minhash_pending[sample_id] = (smda_version, MINHASH_SHINGLER_REVISION)
+
+    def test_only_the_architecture_the_threshold_was_raised_for_is_stale(self):
+        storage, sample_ids = self._storage()
+        self.assertEqual([sample_ids["arm"]], storage.getSamplesWithStaleMinHashes("5.0.2"))
+        self.assertEqual(1, storage.countSamplesWithStaleMinHashes("5.0.2"))
+        # older than its own threshold, an Intel sample is still stale
+        storage.setMinHashVersionForSamples("4.4.4", [sample_ids["intel"]])
+        self.assertEqual(sorted(sample_ids.values()), storage.getSamplesWithStaleMinHashes("5.0.2"))
+        # and a threshold mcrit knows nothing about holds every architecture to it
+        storage.setMinHashVersionForSamples("4.11.0")
+        self.assertEqual(sorted(sample_ids.values()), storage.getSamplesWithStaleMinHashes("5.0.3"))
+
+    def test_a_sample_of_no_known_architecture_is_held_to_the_threshold(self):
+        storage, sample_ids = self._storage()
+        self._set_architecture(storage, sample_ids["intel"], "")
+        self.assertEqual(sorted(sample_ids.values()), storage.getSamplesWithStaleMinHashes("5.0.2"))
+
+    def test_a_pending_sample_counts_by_its_architecture(self):
+        storage, sample_ids = self._storage()
+        for sample_id in sample_ids.values():
+            self._set_pending(storage, sample_id, "4.11.0")
+        self.assertEqual([sample_ids["intel"]], storage.getSamplesWithPendingMinHashes("5.0.2"))
+        self.assertEqual([], storage.getSamplesWithPendingMinHashes("5.0.3"))
+
+
+@pytest.mark.mongo
+class ArchitectureThresholdsMongo(ArchitectureThresholds):
+    DB_NAME = "test_architecture_thresholds"
+
+    def _storage(self, storage_config=None):
+        server, port = getTestMongoServerAndPort()
+        self.addCleanup(lambda: pymongo.MongoClient(server, int(port)).drop_database(self.DB_NAME))
+        mongo_config = McritConfig()
+        mongo_config.STORAGE_CONFIG = StorageConfig(
+            STORAGE_METHOD=StorageFactory.STORAGE_METHOD_MONGODB, STORAGE_SERVER=server, STORAGE_PORT=port, STORAGE_MONGODB_DBNAME=self.DB_NAME
+        )
+        mongo_config.QUEUE_CONFIG = QueueConfig(QUEUE_METHOD=QueueFactory.QUEUE_METHOD_FAKE)
+        pymongo.MongoClient(server, int(port)).drop_database(self.DB_NAME)
+        return super()._storage(mongo_config)
+
+    def _set_architecture(self, storage, sample_id, architecture):
+        storage._database.samples.update_one({"sample_id": sample_id}, {"$set": {"architecture": architecture}})
+
+    def _set_pending(self, storage, sample_id, smda_version):
+        pending = {"smda_version": smda_version, "shingler_revision": MINHASH_SHINGLER_REVISION}
+        storage._database.samples.update_one({"sample_id": sample_id}, {"$set": {"minhash_pending": pending}})
+
+    def test_pichashes_are_stale_by_architecture_too(self):
+        storage, sample_ids = self._storage()
+        # stamped by an older smda, and unstamped with a report of one
+        storage._database.samples.update_many({}, {"$set": {"pichash_smda_version": "4.11.0"}})
+        for unstamped in (False, True):
+            if unstamped:
+                storage._database.samples.update_many({}, {"$set": {"pichash_smda_version": None, "smda_version": "4.11.0"}})
+            stale = sorted(document["sample_id"] for document in storage._database.samples.find(storage._stalePicHashQuery("5.0.2")))
+            self.assertEqual([sample_ids["arm"]], stale, unstamped)
+            self.assertEqual(2, storage._database.samples.count_documents(storage._stalePicHashQuery("5.0.3")), unstamped)
 
 
 class RepairRouteAndClient(unittest.TestCase):
