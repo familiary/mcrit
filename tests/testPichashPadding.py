@@ -322,6 +322,31 @@ class PichashPaddingTest(TestCase):
         self.assertEqual([], report["problems"])
         self.assertEqual(1, report["functions"]["rewritten"] + report["functions"]["swept"])
 
+    def test_verify_names_padded_values_left_after_unpad(self):
+        """A worker of the new release left running after the unpad sweep writes padded values,
+        which the previous release never finds; verify has to name them before it is deployed."""
+        server, port = getTestMongoServerAndPort()
+        report = migrate_pichash_padding.run(self.db, "unpad")
+        self.assertEqual([], report["problems"])
+        target = self._leading_zero_function()
+        self.db.functions.update_one({"function_id": target["function_id"]}, {"$set": {"_pichash": target["_pichash"]}})
+        report = migrate_pichash_padding.run(self.db, "verify")
+        self.assertEqual(1, report["collections"]["functions"]["leading_zero_pichashes"])
+        self.assertEqual(1, len(report["problems"]), report["problems"])
+        self.assertIn("leading zero", report["problems"][0])
+        self.assertEqual(1, migrate_pichash_padding.main(["--mode", "verify", "--host", server, "--port", str(port), "--db", DB_NAME]))
+        # a padded block hash alone is named too
+        self.db.functions.update_one({"function_id": target["function_id"]}, {"$set": {"_pichash": short_form(target["_pichash"])}})
+        with_blocks = next(document for document in self.functions if document.get("_picblockhashes"))
+        self.db.functions.update_one({"function_id": with_blocks["function_id"]}, {"$set": {"_picblockhashes.0.hash": encode_pichash_value(0x77, padded=True)}})
+        report = migrate_pichash_padding.run(self.db, "verify")
+        self.assertEqual(1, report["collections"]["functions"]["documents_with_leading_zero_blockhashes"])
+        self.assertEqual(1, len(report["problems"]), report["problems"])
+        # unpad sweeps them up again
+        report = migrate_pichash_padding.run(self.db, "unpad")
+        self.assertEqual([], report["problems"])
+        self.assertEqual(0, migrate_pichash_padding.main(["--mode", "verify", "--host", server, "--port", str(port), "--db", DB_NAME]))
+
     def test_the_command_line_entry_point(self):
         server, port = getTestMongoServerAndPort()
         self.assertEqual(0, migrate_pichash_padding.main(["--mode", "verify", "--host", server, "--port", str(port), "--db", DB_NAME]))
@@ -405,6 +430,8 @@ class PichashPaddingTest(TestCase):
             "padded_pichashes": functions.count_documents(migrate_pichash_padding.padded_query()),
             "documents_with_unpadded_blockhashes": functions.count_documents(migrate_pichash_padding.unpadded_block_query()),
             "documents_with_padded_blockhashes": functions.count_documents(migrate_pichash_padding.padded_block_query()),
+            "leading_zero_pichashes": functions.count_documents(migrate_pichash_padding.leading_zero_query("_pichash")),
+            "documents_with_leading_zero_blockhashes": functions.count_documents(migrate_pichash_padding.leading_zero_query("_picblockhashes.hash")),
             "unspellable_pichashes": functions.count_documents(migrate_pichash_padding.unspellable_query()),
             "documents_with_unspellable_blockhashes": functions.count_documents(migrate_pichash_padding.unspellable_block_query()),
         }

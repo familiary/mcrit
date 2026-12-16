@@ -24,7 +24,8 @@ reasoning is still at hand, rather than reconstructing it from the commit log at
   variable-width values, and keeps refusing range and sort, until
   `python -m mcrit.migrations.migrate_pichash_padding --mode pad` has rewritten them and set the
   `pichash_padded` settings flag, which `/status` reports. `--mode verify` checks the stored
-  widths and `--mode unpad` rolls back.
+  widths against the flag both ways, so after `--mode unpad`, the rollback, it names padded values
+  with a leading zero, which the previous release misses.
   - **Upgrading:** stop the server and workers for `pad` or `unpad` and restart them afterwards.
     Both refuse to start while the queue collection in the migrated database holds queued or
     in-progress jobs, unless `--force` is given. A server left running answers a lookup of a value

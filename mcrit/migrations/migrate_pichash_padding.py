@@ -15,18 +15,23 @@ Modes:
             did not see; --no-sweep skips it when nothing could have written meanwhile. Then the
             settings flag `pichash_padded` is set, which switches every reader and writer of the
             instance to the padded shape, and verify runs, unless --no-verify is given.
-  verify  - count the values that are still unpadded and check the flag against them;
-            exits 1 when the flag says padded but unpadded values remain, or when values
-            outside 0..2**64-1 are stored, which neither mode can rewrite.
+  verify  - count the values of each width and check the flag against them; exits 1 when the
+            flag says padded but unpadded values remain, when it says unpadded but padded
+            values with a leading zero remain (the ones `hex()` never writes, which a reader
+            of the old width misses), or when values outside 0..2**64-1 are stored, which
+            neither mode can rewrite.
   unpad   - rollback: rewrite every value with `hex()` again and clear the flag; it sweeps
             and verifies as pad does.
 
 Stop the mcrit server and its workers before `pad` and `unpad`. Both refuse to start while the
 job queue holds queued or in-progress jobs, unless --force is given. The queue checked is the
 configured queue collection in the database being migrated, where MCRIT keeps it by default; an
-idle server holds no jobs and so passes the check, which does not replace stopping it. A server left running keeps writing the old width,
-which the sweep catches, and its answers are not reliable meanwhile: a lookup of a value with a
-leading zero reads both spellings in two index scans, and misses the holders rewritten between
+idle server holds no jobs and so passes the check, which does not replace stopping it. A queue
+kept in another database (QUEUE_MONGODB_DBNAME) is not checked. A server left running keeps
+writing the old width. The sweep catches what it wrote before the sweep reached it, but not what
+it writes after, nor what a process not restarted after the flag change writes; `verify` reports
+both. Its answers are not reliable meanwhile: a lookup of a value with a leading zero reads
+both spellings in two index scans, and misses the holders rewritten between
 them (on a production copy, 438 of 39,251 holders of one value during `pad`). Storage reads the
 flag once per process, so restart them afterwards.
 
@@ -213,7 +218,19 @@ def walk(db, collection_name: str, padded: bool, batch_size: int, sweep: bool = 
     # running, or left by an interrupted earlier run. A second pass from the start finds them in
     # the same order, rather than a regex on the stored values, which MongoDB applies to every
     # fetched document of the hash index.
-    swept = keyset_pass(db, collection_name, padded, batch_size, before_write=before_write)["rewritten"] if sweep else 0
+    swept = 0
+    if sweep:
+        log("sweeping %s from the start" % collection_name)
+        swept_so_far = {"seen": 0, "rewritten": 0}
+
+        def report_sweep(last_function_id, num_seen, num_rewritten):
+            swept_so_far["seen"] += num_seen
+            swept_so_far["rewritten"] += num_rewritten
+            if swept_so_far["seen"] % (batch_size * 10) == 0:
+                elapsed = time.perf_counter() - started
+                log("  swept %d, %d rewritten, %.0f s" % (swept_so_far["seen"], swept_so_far["rewritten"], elapsed))
+
+        swept = keyset_pass(db, collection_name, padded, batch_size, before_write=before_write, on_batch=report_sweep)["rewritten"]
     state["finished_at"] = datetime.now(UTC).isoformat()
     put_state(db, state)
     elapsed = time.perf_counter() - started
@@ -270,11 +287,16 @@ def count_spellings(db, collection_name: str) -> Dict[str, int]:
     """What verify counts, in one pass over the collection instead of one scan per count."""
     unpadded = "^0x[0-9a-f]{1,%d}$" % (PICHASH_HEX_DIGITS - 1)
     padded = "^0x[0-9a-f]{%d}$" % PICHASH_HEX_DIGITS
+    leading_zero = "^0x0[0-9a-f]{%d}$" % (PICHASH_HEX_DIGITS - 1)
     flags = {
         "unpadded_pichashes": _matches("$_pichash", unpadded),
         "padded_pichashes": _matches("$_pichash", padded),
         "documents_with_unpadded_blockhashes": _any_block(unpadded),
         "documents_with_padded_blockhashes": _any_block(padded),
+        # padded with a leading zero: `hex()` never writes these, so under a cleared flag they are
+        # the padded values a reader of the old width misses
+        "leading_zero_pichashes": _matches("$_pichash", leading_zero),
+        "documents_with_leading_zero_blockhashes": _any_block(leading_zero),
         # a stored value that is not null and that no width spells: "-0x5", 2**64 or more, not a string
         "unspellable_pichashes": {"$and": [{"$not": [{"$in": [{"$type": "$_pichash"}, ["missing", "null"]]}]}, {"$not": [_matches("$_pichash", SPELLABLE_PATTERN)]}]},
         "documents_with_unspellable_blockhashes": _any_block(SPELLABLE_PATTERN, negate=True),
@@ -294,10 +316,13 @@ def verify(db) -> Dict[str, Any]:
     for collection_name in COLLECTIONS:
         counts = count_spellings(db, collection_name)
         report["collections"][collection_name] = counts
-        # only one direction is a problem: a 16-digit value is legitimate under either encoding
-        # (most 64 bit pichashes have no leading zero), an unpadded one only while the flag is unset
+        # a 16-digit value without a leading zero is legitimate under either encoding (most 64
+        # bit pichashes have none); an unpadded one is wrong while the flag is set, and one with
+        # a leading zero, which `hex()` never writes, while it is unset
         if flag and (counts["unpadded_pichashes"] or counts["documents_with_unpadded_blockhashes"]):
             report["problems"].append("%s: flag says padded but unpadded values remain; re-run --mode pad" % collection_name)
+        if not flag and (counts["leading_zero_pichashes"] or counts["documents_with_leading_zero_blockhashes"]):
+            report["problems"].append("%s: flag says unpadded but padded values with a leading zero remain; re-run --mode unpad" % collection_name)
         # neither mode rewrites these: under either flag they sort out of place, and some of them
         # no reader decodes
         if counts["unspellable_pichashes"] or counts["documents_with_unspellable_blockhashes"]:
