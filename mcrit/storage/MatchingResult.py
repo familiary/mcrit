@@ -549,7 +549,7 @@ class MatchingResult:
             # scale the whole compound score with frequency weight
             match.matched_link_score = (0.1 * position_score + 0.2 * size_score + 0.7 * match.matched_score) / family_adjustment_value
             match.matched_unique = num_families_matched == 1
-            link_matches.sort(key=lambda x: (x.matched_link_score, x.function_id), reverse=True)
+        link_matches.sort(key=lambda x: (x.matched_link_score, x.function_id), reverse=True)
         return link_matches
 
     def clusterLinkHuntResult(self, function_entries, link_hunt_matches):

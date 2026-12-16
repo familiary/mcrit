@@ -245,6 +245,25 @@ class MinHashingTestSuite(unittest.TestCase):
         assert len(matching_result.function_matches) == 719
         assert len(matching_result.filtered_function_matches) == 719
 
+    def testMatchingResultLinkHuntScoresEveryMatchOnce(self):
+        """getLinkHuntResults sorted the list inside the loop that scores it, so iteration ran
+        over a list being reordered under it: a match still carrying a score from an earlier
+        call could be passed over and keep that score, and the sort ran once per match."""
+        THIS_FILE_PATH = str(os.path.abspath(__file__))
+        PROJECT_ROOT = str(os.path.abspath(os.sep.join([THIS_FILE_PATH, "..", ".."])))
+        example_file_path = os.sep.join([PROJECT_ROOT, "tests", "example_matching_report.json"])
+        with open(example_file_path) as fjson:
+            match_json = json.load(fjson)
+
+        matching_result = MatchingResult.fromDict(match_json)
+        fresh = [(match.function_id, match.matched_sample_id, match.matched_function_id, match.matched_link_score) for match in matching_result.getLinkHuntResults(min_score=50)]
+        # a score left over from an earlier call, higher than any this call computes
+        for function_match in matching_result.function_matches:
+            function_match.matched_link_score = 1000.0
+        again = matching_result.getLinkHuntResults(min_score=50)
+        assert [(match.function_id, match.matched_sample_id, match.matched_function_id, match.matched_link_score) for match in again] == fresh
+        assert all(match.matched_link_score < 1000.0 for match in again)
+
     def testMatchingResultRoundTripsThroughItsWireFormat(self):
         """toDict must hand back the shape the matchers produce and fromDict reads: a list of
         per-function summaries. It used to emit a dict keyed by function_id, which fromDict could

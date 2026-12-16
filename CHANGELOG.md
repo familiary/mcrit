@@ -15,6 +15,14 @@ reasoning is still at hand, rather than reconstructing it from the commit log at
 
 ## [Unreleased]
 
+### Fixed
+
+- `MatchingResult.getLinkHuntResults` sorted its result list inside the loop that scores it (#328),
+  so the loop ran over a list being reordered under it and sorted once per match. A match that
+  still carried a score from an earlier call could be passed over and keep that stale score: on
+  `tests/example_matching_report.json`, 330 of 661 results on a second call. It now scores every
+  match, then sorts once instead of once per match, which is what made it crawl on large reports.
+
 ## [1.17.0] - 2026-12-07
 
 **Minor release: hardened imports and requests, a server that listens on loopback by default, and
