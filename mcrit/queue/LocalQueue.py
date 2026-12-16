@@ -261,7 +261,7 @@ class Job:
 
     @property
     def is_failed(self):
-        return self._data["attempts_left"] == 0
+        return self._data["attempts_left"] <= 0
 
     @property
     def locked_by(self):
@@ -427,7 +427,7 @@ class LocalQueue:
         # as None
         if doc["started_at"] and doc["locked_by"] and not (doc["finished_at"] or doc["terminated"]):
             return "in_progress"
-        if doc["attempts_left"] == 0 and not doc["finished_at"] and not doc["terminated"]:
+        if doc["attempts_left"] <= 0 and not doc["finished_at"] and not doc["terminated"]:
             return "failed"
         if not doc["finished_at"] and not doc["locked_by"] and not doc["terminated"]:
             return "queued"
