@@ -19,20 +19,19 @@ reasoning is still at hand, rather than reconstructing it from the commit log at
 
 - `mcrit client submit --disassembler ida`, using IDA Pro headlessly instead of SMDA to disassemble
   submitted files, with `--ida-sigs` applying a FLIRT signature bundle and `--ida-sig-min-matches`
-  setting how many functions a signature must name to be kept, and `--ida-saved-databases` opening the
-  database saved beside a sample (`<sample>.i64`) so the functions an analyst named there reach MCRIT
-  as labels. It needs IDA Pro 9.1+, its licence
-  accepted once in the GUI, `pip install "mcrit[ida]"` and `IDADIR`; without the package the run
-  stops with that hint before any file is touched. Every file
-  is disassembled in its own subprocess because the headless IDA library holds one database per
-  process, so worker mode is forced for the `dir`/`recursive`/`malpedia` modes and a file exceeding
-  `--worker-timeout` is skipped silently apart from the timeout line - raise the timeout for large
-  samples and when signatures are applied, as probing them is the slow part. Two limits to know:
-  FLIRT results arrive as function labels attributed to the submitting user, not as a per-function
-  library flag, and base-address suffixes in filenames are ignored because IDA's loader decides the
-  base address. A file of no format IDA recognises is loaded as a raw binary rather than refused, so
-  a file in which IDA finds no functions is skipped instead of being stored as an empty sample
-  ([#83]).
+  setting how many functions a signature must name to be kept, and `--ida-saved-databases` opening
+  the database saved beside a sample (`<sample>.i64`) so the functions an analyst named there reach
+  MCRIT as labels. It needs IDA Pro 9.1+, its licence accepted once in the GUI,
+  `pip install "mcrit[ida]"` and `IDADIR`; without the package the run stops with that hint before
+  any file is touched. Every file is disassembled in its own subprocess because the headless IDA
+  library holds one database per process, so worker mode is forced for the
+  `dir`/`recursive`/`malpedia` modes and a file exceeding `--worker-timeout` is skipped silently
+  apart from the timeout line - raise the timeout for large samples and when signatures are applied,
+  as probing them is the slow part. Two limits to know: FLIRT results arrive as function labels
+  attributed to the submitting user, not as a per-function library flag, and base-address suffixes
+  in filenames are ignored because IDA's loader decides the base address. A file of no format IDA
+  recognises is loaded as a raw binary rather than refused, so a file in which IDA finds no
+  functions is skipped instead of being stored as an empty sample ([#83]).
 
 ### Changed
 
