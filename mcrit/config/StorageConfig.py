@@ -104,6 +104,17 @@ class StorageConfig(ConfigInterface):
     # function_ids per $in query. Must stay well under Mongo's 16 MB command limit; smaller
     # slices also give the thread pool something to overlap.
     STORAGE_CACHE_FETCH_SLICE_SIZE: int = 500000
+    # Look up (when matching) and write (when indexing) this many band collections at once. A
+    # band's lookup is one $in that mongod answers as a serial run of index seeks, so the bands one
+    # after another leave all but one band's read latency waiting (#328). Measured warm on 20
+    # synthetic bands of 200k documents: candidates for 1,000 functions 0.320 s serial, 0.218 s at
+    # 4 threads; postings of 4,000 functions written in 4.5 s and 2.1 s; same candidates, skip
+    # counts and band documents. 1 keeps the bands one after another. 0 (the default) derives
+    # min(4, max(1, cpu_count // 2)) at config load, as STORAGE_CACHE_FETCH_THREADS does, and logs
+    # the resolved value; more than the number of bands buys nothing. The fetch and the band
+    # lookups of a job never run at the same time, so with N concurrent jobs keep
+    # N x max(this, STORAGE_CACHE_FETCH_THREADS) <= pymongo's maxPoolSize (default 100).
+    STORAGE_BAND_THREADS: int = 0
     # Skip band hashes whose posting list is longer than this when generating candidates.
     # 0 (the default) keeps every posting list, i.e. the behaviour this knob was added to.
     #
@@ -192,6 +203,14 @@ class StorageConfig(ConfigInterface):
             LOGGER.info(
                 "STORAGE_CACHE_FETCH_THREADS resolved to %d (derived from cpu_count=%d)",
                 self.STORAGE_CACHE_FETCH_THREADS,
+                cpu_count,
+            )
+        if not self.STORAGE_BAND_THREADS:
+            cpu_count = os.cpu_count() or 1
+            self.STORAGE_BAND_THREADS = min(4, max(1, cpu_count // 2))
+            LOGGER.info(
+                "STORAGE_BAND_THREADS resolved to %d (derived from cpu_count=%d)",
+                self.STORAGE_BAND_THREADS,
                 cpu_count,
             )
         if not self.STORAGE_MATCHING_CACHE_MAX_ENTRIES and self.STORAGE_MATCHING_CACHE_MAX_BYTES:

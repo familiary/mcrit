@@ -15,6 +15,19 @@ reasoning is still at hand, rather than reconstructing it from the commit log at
 
 ## [Unreleased]
 
+### Changed
+
+- **Band lookups and band writes run side by side ([familiary/mcrit#328]).** Candidate generation, the shortlist's
+  stage 1 included, looks up the band collections of a batch at once instead of one after another,
+  and indexing writes their postings at once, over `STORAGE_BAND_THREADS` threads (new; `0`, the
+  default, derives `min(4, cpu_count / 2)` and logs it, `1` restores the serial loop). Candidates
+  and the df cutoff's skip counts are unchanged. Measured warm on 20 synthetic bands of 200,000
+  documents, 1,000 query functions against a cutoff of 200, on a shared 4-core host: 0.320 s
+  serial, 0.218 s at 4 threads; writing 4,000 functions' postings, 4.5 s and 2.1 s. Indexing holds
+  that many bands' posting lists at once instead of one, and a band whose write fails no longer
+  stops the bands after it from being written. Keep concurrent jobs x threads within pymongo's
+  `maxPoolSize` (`docs/TUNING.md`).
+
 ## [1.17.0] - 2026-12-07
 
 **Minor release: hardened imports and requests, a server that listens on loopback by default, and
@@ -2291,6 +2304,7 @@ date, the version, and what changed.
 [mcritweb#59]: https://github.com/fkie-cad/mcritweb/issues/59
 [mcritweb#76]: https://github.com/fkie-cad/mcritweb/issues/76
 [familiary/mcritweb#55]: https://github.com/familiary/mcritweb/issues/55
+[familiary/mcrit#328]: https://github.com/familiary/mcrit/issues/328
 [#42]: https://github.com/danielplohmann/mcrit/issues/42
 [#207]: https://github.com/danielplohmann/mcrit/issues/207
 [#210]: https://github.com/danielplohmann/mcrit/issues/210

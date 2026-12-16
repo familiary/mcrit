@@ -2424,7 +2424,9 @@ class MongoDbStorage(StorageInterface):
         for row, minhash in enumerate(hashed):
             band_hash_matrix[row] = list(self.getBandHashesForMinHash(minhash).values())
         function_ids = [minhash.function_id for minhash in hashed]
-        for column, band_number in enumerate(band_numbers):
+
+        def write_band(column_and_band: Tuple[int, int]) -> None:
+            column, band_number = column_and_band
             band_data = {}
             for band_hash, function_id in zip(band_hash_matrix[:, column].tolist(), function_ids):
                 band_data.setdefault(band_hash, []).append(function_id)
@@ -2433,6 +2435,11 @@ class MongoDbStorage(StorageInterface):
             del band_data
             for offset in range(0, len(band_items), self._MINHASH_UPDATE_BATCH):
                 self._updateBands({band_number: dict(band_items[offset : offset + self._MINHASH_UPDATE_BATCH])})
+
+        # each band is its own collection, so the bands are written side by side; the slices of one
+        # band stay in order. Up to STORAGE_BAND_THREADS bands' posting lists are held at once.
+        for _ in self._mapBands(write_band, list(enumerate(band_numbers))):
+            pass
 
     # a band document whose posting list is empty (or missing) holds nothing a candidate
     # lookup could find; it is residue, not index (#149)
@@ -2799,6 +2806,59 @@ class MongoDbStorage(StorageInterface):
             return None
         return lambda band_hash, df: skips.addSkipped(band_hash_to_function_ids[band_hash], df)
 
+    def _bandThreads(self, num_bands: int) -> int:
+        """How many bands are looked up or written at once: STORAGE_BAND_THREADS, at most one per band."""
+        return max(1, min(num_bands, int(getattr(self._storage_config, "STORAGE_BAND_THREADS", 1) or 1)))
+
+    def _mapBands(self, work: Callable[[Any], Any], items: List[Any]) -> Iterator[Any]:
+        """work(item) for every item, over STORAGE_BAND_THREADS threads, yielded in the order of `items`.
+
+        A band is its own collection, and its lookup or write is one round trip that mongod serves
+        as a run of index seeks, so one band at a time leaves every other band's latency waiting
+        (#328). Threads, not processes: pymongo releases the GIL for socket I/O and BSON decoding.
+        At 1 the bands run one after another, each finished before the next starts, as they always
+        did. A band that fails raises once the bands ahead of it are yielded; the bands already
+        running are let finish first.
+        """
+        threads = self._bandThreads(len(items))
+        if threads <= 1:
+            yield from map(work, items)
+            return
+        with ThreadPoolExecutor(max_workers=threads) as pool:
+            yield from pool.map(work, items)
+
+    def _lookupBands(
+        self,
+        target_band_hashes_per_band: Dict[int, Set[int]],
+        band_hash_to_function_ids: Dict[int, Dict[int, Set[int]]],
+        plan: Tuple[int, bool, bool],
+        skips: Optional[BandDfSkips],
+        convert: Callable[[Dict[str, Any]], Any],
+    ) -> Iterator[Tuple[int, List[Any]]]:
+        """(band_number, [convert(hit) for each hit]) for every band, in band order.
+
+        The bands are looked up concurrently (_mapBands), and `convert` runs in the lookup's thread,
+        so a posting list is turned into what the caller keeps while the other bands are still in
+        flight. The hashes the cutoff skipped are collected per band and counted into `skips` here,
+        band by band, in the order a serial loop counts them - so candidates and skip counts are the
+        same whatever the thread count.
+        """
+        band_numbers = list(target_band_hashes_per_band)
+        counters = {band_number: self._skipCounter(skips, plan, band_hash_to_function_ids[band_number]) for band_number in band_numbers}
+
+        def lookup(band_number: int) -> Tuple[List[Any], List[Tuple[int, int]]]:
+            skipped: List[Tuple[int, int]] = []
+            on_skipped = (lambda band_hash, df: skipped.append((band_hash, df))) if counters[band_number] is not None else None
+            hits = [convert(hit) for hit in self._bandLookupHits(band_number, list(target_band_hashes_per_band[band_number]), plan, on_skipped)]
+            return hits, skipped
+
+        for band_number, (hits, skipped) in zip(band_numbers, self._mapBands(lookup, band_numbers)):
+            counter = counters[band_number]
+            if counter is not None:
+                for band_hash, df in skipped:
+                    counter(band_hash, df)
+            yield band_number, hits
+
     def _getCandidatesForMinHashesNumpy(self, function_id_to_minhash: Dict[int, "MinHash"], band_matches_required=1, as_arrays=False, band_df_cutoff=None, skips=None):
         """Variant C: accumulate band hits as int64 arrays instead of dict[qid][cid] -> count.
 
@@ -2811,14 +2871,16 @@ class MongoDbStorage(StorageInterface):
         target_band_hashes_per_band, band_hash_to_function_ids = self._collectBandHashTargets(function_id_to_minhash, skips)
         hit_chunks = {}
         plan = self._bandLookupPlan(band_df_cutoff)
-        for band_number, band_hashes in target_band_hashes_per_band.items():
-            on_skipped = self._skipCounter(skips, plan, band_hash_to_function_ids[band_number])
-            for hit in self._bandLookupHits(band_number, list(band_hashes), plan, on_skipped):
-                reference_function_ids = band_hash_to_function_ids[band_number][hit["band_hash"]]
-                # int64, not int32: function ids come from a counter that never reuses an id, so they
-                # pass 2**31 - 1 within a few million samples. numpy 2 then raises OverflowError, and
-                # numpy 1.x silently wraps the id onto a different function.
-                posting_list = np.array(hit.get("function_ids") or [], dtype=np.int64)
+
+        def as_posting_array(hit: Dict[str, Any]) -> Tuple[int, np.ndarray]:
+            # int64, not int32: function ids come from a counter that never reuses an id, so they
+            # pass 2**31 - 1 within a few million samples. numpy 2 then raises OverflowError, and
+            # numpy 1.x silently wraps the id onto a different function.
+            return hit["band_hash"], np.array(hit.get("function_ids") or [], dtype=np.int64)
+
+        for band_number, hits in self._lookupBands(target_band_hashes_per_band, band_hash_to_function_ids, plan, skips, as_posting_array):
+            for band_hash, posting_list in hits:
+                reference_function_ids = band_hash_to_function_ids[band_number][band_hash]
                 for function_id in reference_function_ids:
                     if function_id not in hit_chunks:
                         hit_chunks[function_id] = [posting_list]
@@ -2859,14 +2921,17 @@ class MongoDbStorage(StorageInterface):
         candidates = {}
         target_band_hashes_per_band, band_hash_to_function_ids = self._collectBandHashTargets(function_id_to_minhash, skips)
         plan = self._bandLookupPlan(band_df_cutoff)
-        for band_number, band_hashes in target_band_hashes_per_band.items():
-            on_skipped = self._skipCounter(skips, plan, band_hash_to_function_ids[band_number])
-            for hit in self._bandLookupHits(band_number, list(band_hashes), plan, on_skipped):
-                reference_function_ids = band_hash_to_function_ids[band_number][hit["band_hash"]]
+
+        def as_posting_list(hit: Dict[str, Any]) -> Tuple[int, List[int]]:
+            return hit["band_hash"], hit.get("function_ids") or []
+
+        for band_number, hits in self._lookupBands(target_band_hashes_per_band, band_hash_to_function_ids, plan, skips, as_posting_list):
+            for band_hash, posting_list in hits:
+                reference_function_ids = band_hash_to_function_ids[band_number][band_hash]
                 for function_id in reference_function_ids:
                     if function_id not in candidates:
                         candidates[function_id] = {}
-                    for hit_function_id in hit.get("function_ids") or []:
+                    for hit_function_id in posting_list:
                         if hit_function_id not in candidates[function_id]:
                             candidates[function_id][hit_function_id] = 0
                         candidates[function_id][hit_function_id] += 1
