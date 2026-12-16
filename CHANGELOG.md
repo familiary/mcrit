@@ -23,9 +23,10 @@ reasoning is still at hand, rather than reconstructing it from the commit log at
   instruction's mnemonic and operands and bash's 228,095 instructions hold 68,733 distinct ones. It
   now escapes each instruction once per function, and keeps Intel escapes in a per-process cache of
   at most 131,072 entries (about 35 MB) that is emptied when full. Hashing bash takes 1.15 ms per
-  function instead of 2.43 ms, starting from an empty cache. The minhashes are bit-identical, checked
-  over every SMDA report in the test fixtures, so nothing needs reindexing. AArch64, ARM, CIL and
-  Dalvik instructions are escaped every time as before: AArch64's escaper reads the instruction bytes.
+  function instead of 2.43 ms, starting from an empty cache. The minhashes are bit-identical,
+  checked over every SMDA report in the test fixtures, so nothing needs reindexing. AArch64, ARM,
+  CIL and Dalvik instructions are escaped every time as before: AArch64's escaper reads the
+  instruction bytes.
 
 ## [1.17.0] - 2026-12-07
 
