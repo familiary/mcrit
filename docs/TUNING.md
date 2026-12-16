@@ -86,6 +86,17 @@ buy, and because the value is what you would restore to on 1.6.0:
 phase runs single-process and ignores the flag, which also removes the run-to-run
 non-determinism pooled matching caused. Indexing still honours `MINHASH_POOL_INDEXING`.
 
+With `MINHASH_POOL_INDEXING`, a worker hashes in a process pool only from
+`MINHASH_POOL_INDEXING_MIN_FUNCTIONS` (default 5,000) hashable functions per call, in a pool it
+starts on first use and keeps until it ends; smaller batches, and every query, hash in the worker's
+own process. A pool process is a fresh interpreter that spends 1.3-1.6 s importing mcrit before it
+hashes anything, so the pool a worker used to start per call cost most of the CPU it used: on 4 cores
+bash's 1,941 functions took 10.8 CPU-seconds pooled and 6.5 in process. On a busy host that made the
+pool slower too, 12.9 s against 4.8 s; only with idle cores did it finish first, 4.7 s against 6.6 s.
+Lower the threshold for a single worker on an otherwise idle host. Under a `spawningworker` each job
+process starts its own pool, so only jobs that hash more than one batch, such as
+`recalculateMinHashes`, reuse it. `0` pools every call; `MINHASH_POOL_INDEXING = False` never pools.
+
 Notes on the individual knobs:
 
 * **Batch size** trades memory for speed: `1000` is ~1.5x faster than `200` for ~1.5x the peak

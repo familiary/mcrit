@@ -77,6 +77,11 @@ class RebuildPathsTest(unittest.TestCase):
         self.worker = self.index.queue._worker
         self.sample_entry = self.storage.addSmdaReport(self.report)
         self.function_entries = self.storage.getFunctionsBySampleId(self.sample_entry.sample_id)
+        # where a test pools, it pools every call: the example report is far below the default threshold
+        patcher = patch.object(self.worker._minhash_config, "MINHASH_POOL_INDEXING_MIN_FUNCTIONS", 0)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.addCleanup(self.worker.shutdownHashingPool)
 
     def _poolIndexing(self, pool):
         # patched rather than set: the config objects are shared class attributes of McritConfig,

@@ -25,6 +25,13 @@ class MinHashConfig(ConfigInterface):
     MINHASH_SEED: int = 0xDEADBEEF
     # When using as server, Gunicorn/Falcon may have issues with multiprocessing while indexing, which can be disabled this way.
     MINHASH_POOL_INDEXING: bool = True
+    # With MINHASH_POOL_INDEXING, hash in a process pool only from this many hashable functions per
+    # call, and in the worker's own process below it. Each pool process is a fresh interpreter that
+    # imports mcrit before it hashes anything (1.3-1.6 s each): on 4 cores bash's 1,941 functions took
+    # 10.8 CPU-seconds pooled and 6.5 in process, and on a busy host 12.9 s pooled against 4.8 s in
+    # process. With idle cores the pool still finished first (4.7 s against 6.6 s).
+    # Queries always hash in process. 0 pools every call, as before.
+    MINHASH_POOL_INDEXING_MIN_FUNCTIONS: int = 5000
     MINHASH_POOL_MATCHING: bool = True
     # The minimum number of band matches a minhash must have before being considered a candidate for matching
     BAND_MATCHES_REQUIRED = 2

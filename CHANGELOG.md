@@ -15,6 +15,20 @@ reasoning is still at hand, rather than reconstructing it from the commit log at
 
 ## [Unreleased]
 
+### Changed
+
+- **Workers hash small batches, and every query, in their own process** ([familiary/mcrit#328]).
+  `Worker.calculateMinHashes` started a spawn-based pool of `cpu_count()` fresh interpreters on
+  every call, and each spends 1.3-1.6 s importing mcrit before it hashes anything. It now pools only
+  from `MINHASH_POOL_INDEXING_MIN_FUNCTIONS` (default 5,000) hashable functions per call, never for
+  a query, and keeps that pool until the worker ends, in one pack per pool process instead of packs
+  of 500. On 4 cores, a query of `ls` (163 functions) takes 0.7 s instead of 1.4 s, and hashing
+  bash's 1,941 functions 6.5 CPU-seconds instead of 10.8. The caveat is wall time on idle cores:
+  with nothing else running, bash hashed in 6.6 s instead of 4.7 s and its query took 9.9 s
+  instead of 8.5 s, while on a busy host the pool was the slower one (12.9 s against 4.8 s). The
+  minhashes are the same. `MINHASH_POOL_INDEXING = False` still never pools, and `0` pools every
+  call as before. A job process of a `spawningworker` keeps its pool only for that job.
+
 ## [1.17.0] - 2026-12-07
 
 **Minor release: hardened imports and requests, a server that listens on loopback by default, and
@@ -2291,6 +2305,7 @@ date, the version, and what changed.
 [mcritweb#59]: https://github.com/fkie-cad/mcritweb/issues/59
 [mcritweb#76]: https://github.com/fkie-cad/mcritweb/issues/76
 [familiary/mcritweb#55]: https://github.com/familiary/mcritweb/issues/55
+[familiary/mcrit#328]: https://github.com/familiary/mcrit/issues/328
 [#42]: https://github.com/danielplohmann/mcrit/issues/42
 [#207]: https://github.com/danielplohmann/mcrit/issues/207
 [#210]: https://github.com/danielplohmann/mcrit/issues/210
