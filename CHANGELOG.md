@@ -27,6 +27,24 @@ reasoning is still at hand, rather than reconstructing it from the commit log at
   Indexing holds that many bands' posting lists at once instead of one, and a band whose write fails
   no longer stops the bands after it from being written. Keep concurrent jobs x threads within
   pymongo's `maxPoolSize` (`docs/TUNING.md`).
+
+## [1.18.0] - 2026-12-16
+
+**Minor release: a new stored data shape for pichashes and minhashes, and nothing else besides a queue
+fix the migrations depend on.** Matching results are unchanged. The release reads the old shape, so
+code and migrations can be deployed separately, but going back to 1.17.0 after migrating takes the
+reverse migrations or a snapshot: see [docs/migration-v1.18.0.md](https://github.com/familiary/mcrit/blob/v1.18.0/docs/migration-v1.18.0.md).
+
+- **Pichashes are stored zero-padded** (#181): `migrate_pichash_padding --mode pad` needs the server
+  and workers stopped (about 30 minutes on 11.76M functions), and afterwards the backend answers range
+  conditions and sorting on `pichash`.
+- **Minhashes are stored as BSON binary** (#256): `migrate_minhash_binary --mode binary` runs with the
+  server up (about 18 minutes on the same corpus).
+- **Jobs charged below zero attempts count as failed** (#334), so a stale job no longer blocks the
+  migrations' idle-queue check.
+
+### Changed
+
 - **Pichashes and picblockhashes are stored zero-padded to 16 hex digits (#145, #181)**, so that
   their string order is their numeric order: the MongoDB backend now answers range conditions on
   `pichash`, and sorts and pages function searches by it through a new (`_pichash`,
@@ -2349,7 +2367,16 @@ date, the version, and what changed.
  * 2022-01-19  v0.8.0: Migrated the client and the examples into the primary MCRIT repository.
  * 2021-12-16  v0.7.0: Initial private release.
 
-[Unreleased]: https://github.com/danielplohmann/mcrit/compare/v1.9.0...HEAD
+[Unreleased]: https://github.com/familiary/mcrit/compare/v1.18.0...HEAD
+[1.18.0]: https://github.com/familiary/mcrit/compare/v1.17.0...v1.18.0
+[1.17.0]: https://github.com/familiary/mcrit/compare/v1.16.0...v1.17.0
+[1.16.0]: https://github.com/familiary/mcrit/compare/v1.15.0...v1.16.0
+[1.15.0]: https://github.com/familiary/mcrit/compare/v1.14.0...v1.15.0
+[1.14.0]: https://github.com/familiary/mcrit/compare/v1.13.0...v1.14.0
+[1.13.0]: https://github.com/familiary/mcrit/compare/v1.12.0...v1.13.0
+[1.12.0]: https://github.com/familiary/mcrit/compare/v1.11.0...v1.12.0
+[1.11.0]: https://github.com/familiary/mcrit/compare/v1.10.0...v1.11.0
+[1.10.0]: https://github.com/familiary/mcrit/compare/v1.9.0...v1.10.0
 [1.9.0]: https://github.com/danielplohmann/mcrit/compare/v1.8.1...v1.9.0
 [#44]: https://github.com/danielplohmann/mcrit/issues/44
 [#142]: https://github.com/danielplohmann/mcrit/issues/142
