@@ -17,13 +17,13 @@ reasoning is still at hand, rather than reconstructing it from the commit log at
 
 ### Changed
 
-- **Responses are serialised by `json.dumps` ([familiary/mcrit#328]).** bson's `json_util` now encodes only what
-  JSON cannot hold itself - the ObjectIds and datetimes of job documents, bytes - instead of first
-  copying the whole payload to find them, and a payload holding a NaN or an infinity is still
-  encoded by `json_util` alone. The bytes sent are the same; a response of a million tuples, the
-  shape of a PicHash query, took 3.9 s to serialise and takes 0.39 s. Job listings, which are mostly
-  BSON values, gain little. A bson `Code` value would lose its `{"$code": ...}` wrapper; MCRIT
-  stores none.
+- **Responses are serialised by `json.dumps` ([familiary/mcrit#328]).** bson's `json_util` now
+  encodes only what JSON cannot hold itself - the ObjectIds and datetimes of job documents, bytes -
+  instead of first copying the whole payload to find them, and a payload holding a NaN or an
+  infinity is still encoded by `json_util` alone. The bytes sent are the same; a response of a
+  million tuples, the shape of a PicHash query, took 3.9 s to serialise and takes 0.39 s. Job
+  listings, which are mostly BSON values, gain little. A bson `Code` value would lose its
+  `{"$code": ...}` wrapper; MCRIT stores none.
 
 ## [1.17.0] - 2026-12-07
 
