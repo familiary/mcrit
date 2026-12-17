@@ -15,6 +15,18 @@ reasoning is still at hand, rather than reconstructing it from the commit log at
 
 ## [Unreleased]
 
+### Changed
+
+- **Minhashing escapes each Intel instruction text once per process** ([familiary/mcrit#328]).
+  `EscapedBlockShingler` escaped every instruction twice, for its block and for the whole function,
+  and escaping was about 70% of hashing time, though Intel's escaper reads nothing but an
+  instruction's mnemonic and operands and bash's 228,095 instructions hold 68,733 distinct ones. It
+  now escapes each instruction once per function, and keeps Intel escapes in a per-process cache of
+  at most 131,072 entries (about 35 MB) that is emptied when full. Hashing bash takes 1.15 ms per
+  function instead of 2.43 ms, starting from an empty cache. The minhashes are bit-identical,
+  checked over every SMDA report in the test fixtures, so nothing needs reindexing. AArch64, ARM,
+  CIL and Dalvik instructions are escaped every time as before: AArch64's escaper reads the
+  instruction bytes.
 ### Fixed
 
 - **Minhashes and pichashes are stale by their own architecture's escaping (#345).** smda declares
@@ -2397,6 +2409,7 @@ date, the version, and what changed.
 [mcritweb#59]: https://github.com/fkie-cad/mcritweb/issues/59
 [mcritweb#76]: https://github.com/fkie-cad/mcritweb/issues/76
 [familiary/mcritweb#55]: https://github.com/familiary/mcritweb/issues/55
+[familiary/mcrit#328]: https://github.com/familiary/mcrit/issues/328
 [#42]: https://github.com/danielplohmann/mcrit/issues/42
 [#207]: https://github.com/danielplohmann/mcrit/issues/207
 [#210]: https://github.com/danielplohmann/mcrit/issues/210
