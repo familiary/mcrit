@@ -13,6 +13,7 @@ from mcrit.config.BandPresets import (
 )
 from mcrit.index.SearchCursor import FullSearchCursor
 from mcrit.index.SearchQueryTree import NodeType
+from mcrit.minhash.EscaperFingerprint import getCompatibilityThresholdsByArchitecture
 from mcrit.minhash.MinHash import MinHash
 
 if TYPE_CHECKING:  # pragma: no cover
@@ -1270,6 +1271,13 @@ class StorageInterface:
             the number of minhashes indexed
         """
         raise NotImplementedError
+
+    @staticmethod
+    def _parseThresholds(threshold_version: str) -> Tuple[Any, Dict[str, Any]]:
+        """The threshold parsed, and the older thresholds of the architectures whose escaping the
+        change behind it left alone (#345): a sample of those is held to its architecture's."""
+        by_architecture = getCompatibilityThresholdsByArchitecture(threshold_version)
+        return version.parse(threshold_version), {architecture: version.parse(value) for architecture, value in by_architecture.items()}
 
     @staticmethod
     def _isStaleMinHashVersion(recorded_version: Optional[str], threshold) -> bool:
