@@ -1329,14 +1329,11 @@ class MongoDbStorage(StorageInterface):
             self._getDb().samples.update_many({"$and": [query, {"minhash_pending": {"$exists": True}}]}, {"$set": pending})
 
     def getSamplesWithPendingMinHashes(self, threshold_version: str) -> List[int]:
-        # few distinct versions are ever pending, so compare those rather than every document
-        threshold = version.parse(threshold_version)
         has_marker = {"minhash_pending.smda_version": {"$exists": True}}
         recorded = self._getDb().samples.distinct("minhash_pending.smda_version", has_marker)
-        compatible = [value for value in recorded if not self._isStaleMinHashVersion(value, threshold)]
-        if not compatible:
+        if not recorded:
             return []
-        query = {"minhash_pending.smda_version": {"$in": compatible}, "minhash_pending.shingler_revision": MINHASH_SHINGLER_REVISION}
+        query = {**self._versionCondition("minhash_pending.smda_version", recorded, threshold_version, stale=False), "minhash_pending.shingler_revision": MINHASH_SHINGLER_REVISION}
         return sorted(document["sample_id"] for document in self._getDb().samples.find(query, {"sample_id": 1, "_id": 0}))
 
     # the first query for a sample's candidates is this small: before hashing, the first candidate
@@ -1376,15 +1373,26 @@ class MongoDbStorage(StorageInterface):
         return self._getDb().xcfg.find_one({"_id": {"$in": function_ids}, "_xcfg": {"$nin": ["", "{}", None]}}, {"_id": 1}) is not None
 
     def _staleMinHashVersionQuery(self, threshold_version: str) -> Dict[str, Any]:
-        """Samples carry few distinct recorded versions, so compare those instead of every document."""
-        threshold = version.parse(threshold_version)
         recorded = self._getDb().samples.distinct("minhash_smda_version")
-        stale_values = [value for value in recorded if self._isStaleMinHashVersion(value, threshold)]
         stale_revisions = [
             {"architecture": architecture, "$or": [{"minhash_shingler_revision": {"$exists": False}}, {"minhash_shingler_revision": {"$lt": since}}]}
             for architecture, since in SHINGLER_REVISION_SINCE.items()
         ]
-        return {"$or": [{"minhash_smda_version": {"$exists": False}}, {"minhash_smda_version": {"$in": stale_values}}, *stale_revisions]}
+        return {"$or": [{"minhash_smda_version": {"$exists": False}}, self._versionCondition("minhash_smda_version", recorded, threshold_version), *stale_revisions]}
+
+    def _versionCondition(self, field: str, recorded_values: List[Any], threshold_version: str, stale: bool = True, as_version=lambda value: value) -> Dict[str, Any]:
+        """The samples whose recorded value of field is stale against threshold_version, or with
+        stale=False compatible with it, each held to its architecture's threshold (#345). Samples
+        carry few distinct recorded values, so those are compared instead of every document."""
+        threshold, by_architecture = self._parseThresholds(threshold_version)
+
+        def matching(limit) -> List[Any]:
+            return [value for value in recorded_values if self._isStaleMinHashVersion(as_version(value), limit) == stale]
+
+        if not by_architecture:
+            return {field: {"$in": matching(threshold)}}
+        clauses = [{"architecture": architecture, field: {"$in": matching(limit)}} for architecture, limit in by_architecture.items()]
+        return {"$or": [*clauses, {"architecture": {"$nin": list(by_architecture)}, field: {"$in": matching(threshold)}}]}
 
     def getSamplesWithStaleMinHashes(self, threshold_version: str) -> List[int]:
         query = self._staleMinHashVersionQuery(threshold_version)
@@ -1423,16 +1431,13 @@ class MongoDbStorage(StorageInterface):
         """Samples whose PicHashes an smda older than the threshold escaped, as recorded by
         recalculateAllPicHashes, or - where it never stamped one - as the report's smda says (#249).
         Like the minhash query, this compares the few distinct recorded values, not every document."""
-        threshold = version.parse(threshold_version)
-        stamped = self._getDb().samples.distinct("pichash_smda_version")
         # distinct answers null for unstamped (or null-stamped) documents, which the other clauses decide
-        stale_stamps = [value for value in stamped if value is not None and self._isStaleMinHashVersion(value, threshold)]
+        stamped = [value for value in self._getDb().samples.distinct("pichash_smda_version") if value is not None]
         reported = self._getDb().samples.distinct("smda_version")
-        stale_reports = [value for value in reported if self._isStaleMinHashVersion(self._stripReportVersionPrefix(value), threshold)]
         return {
             "$or": [
-                {"pichash_smda_version": {"$in": stale_stamps}},
-                {"pichash_smda_version": None, "smda_version": {"$in": stale_reports}},
+                self._versionCondition("pichash_smda_version", stamped, threshold_version),
+                {"pichash_smda_version": None, **self._versionCondition("smda_version", reported, threshold_version, as_version=self._stripReportVersionPrefix)},
                 # a report without any smda version, which distinct need not answer as null
                 {"pichash_smda_version": None, "smda_version": None},
             ],
