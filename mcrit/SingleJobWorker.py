@@ -59,8 +59,11 @@ class SingleJobWorker(Worker):
         return self
 
     def __exit__(self, *args):
-        self.queue.unregisterWorker()
-        self.queue.release_all_jobs()
+        try:
+            self.queue.unregisterWorker()
+            self.queue.release_all_jobs()
+        finally:
+            self.shutdownHashingPool()
 
     #### Overwrite inherited methods to achive execution of a single job ####
 

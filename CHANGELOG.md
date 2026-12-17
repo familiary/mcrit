@@ -17,6 +17,17 @@ reasoning is still at hand, rather than reconstructing it from the commit log at
 
 ### Changed
 
+- **Workers hash small batches, and every query, in their own process** ([familiary/mcrit#328]).
+  `Worker.calculateMinHashes` started a spawn-based pool of `cpu_count()` fresh interpreters on
+  every call, and each spends 1.3-1.6 s importing mcrit before it hashes anything. It now pools only
+  from `MINHASH_POOL_INDEXING_MIN_FUNCTIONS` (default 5,000) hashable functions per call, never for
+  a query, and keeps that pool until the worker ends, in one pack per pool process instead of packs
+  of 500. On 4 cores, a query of `ls` (163 functions) takes 0.7 s instead of 1.4 s, and hashing
+  bash's 1,941 functions 6.5 CPU-seconds instead of 10.8. Together with the escape cache below,
+  in-process hashing also wins on wall time on idle cores: bash hashes in 3.5 s instead of 4.7 s and
+  its query takes 6.4 s instead of 8.8 s; without the cache, the pool was still faster there. The
+  minhashes are the same. `MINHASH_POOL_INDEXING = False` still never pools, and `0` pools every
+  call as before. A job process of a `spawningworker` keeps its pool only for that job.
 - **Minhashing escapes each Intel instruction text once per process** ([familiary/mcrit#328]).
   `EscapedBlockShingler` escaped every instruction twice, for its block and for the whole function,
   and escaping was about 70% of hashing time, though Intel's escaper reads nothing but an

@@ -2,12 +2,14 @@
 
 import hashlib
 import logging
+import math
 import os
 import signal
 import threading
 import uuid
 from datetime import UTC, datetime, timedelta
 from itertools import zip_longest
+from multiprocessing import cpu_count
 from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
 import tqdm
@@ -76,6 +78,9 @@ class Worker(QueueRemoteCallee):
         self._shingler_config = config.SHINGLER_CONFIG
         self._queue_config = config.QUEUE_CONFIG
         self.minhasher = MinHasher(config.MINHASH_CONFIG, config.SHINGLER_CONFIG)
+        # created on the first call that hashes enough functions to pool, then kept for the next ones
+        self._hashing_pool = None
+        self._hashing_pool_lock = threading.Lock()
         if storage:
             self._storage = storage
         else:
@@ -85,8 +90,11 @@ class Worker(QueueRemoteCallee):
         return self
 
     def __exit__(self, *args):
-        self.queue.unregisterWorker()
-        self.queue.release_all_jobs()
+        try:
+            self.queue.unregisterWorker()
+            self.queue.release_all_jobs()
+        finally:
+            self.shutdownHashingPool()
 
     def run(self):
         # jobs run in this process while the heartbeat reports it alive, so nothing else would reclaim
@@ -887,12 +895,47 @@ class Worker(QueueRemoteCallee):
                 packed_items.append(sliced)
         return packed_items
 
+    def _getHashingPool(self):
+        """The process pool this worker hashes large batches in, started on first use and kept until
+        shutdownHashingPool: its processes are fresh interpreters that take a second or more each to
+        import mcrit, which a pool started per call paid again for every sample and workpack."""
+        with self._hashing_pool_lock:
+            if self._hashing_pool is None:
+                processes = cpu_count()
+                LOGGER.info("Starting a process pool of %d processes for hashing.", processes)
+                self._hashing_pool = (create_process_pool(processes), processes)
+            return self._hashing_pool
+
+    def shutdownHashingPool(self, terminate=False):
+        """Stop the hashing pool, if one was started: close it and wait for its processes to exit, or with
+        terminate stop them where they are. The next call that pools starts a new one."""
+        with self._hashing_pool_lock:
+            hashing_pool, self._hashing_pool = self._hashing_pool, None
+        if hashing_pool is not None:
+            pool = hashing_pool[0]
+            if terminate:
+                pool.terminate()
+            else:
+                pool.close()
+            pool.join()
+
+    def _usesHashingPool(self, num_functions, allow_pool):
+        if not allow_pool or not self._minhash_config.MINHASH_POOL_INDEXING:
+            return False
+        # a MinHashConfig from before this setting (docker-mcrit ships its own) has none
+        return num_functions >= getattr(self._minhash_config, "MINHASH_POOL_INDEXING_MIN_FUNCTIONS", 5000)
+
     #### used by Worker(updateMinHashes) and MatcherQuery #####
 
     # Reports PROGRESS
-    def calculateMinHashes(self, function_entries, progress_reporter=NoProgressReporter(), failed_function_ids=None):
+    def calculateMinHashes(self, function_entries, progress_reporter=NoProgressReporter(), failed_function_ids=None, allow_pool=True):
         """MinHashes of the given functions; failed_function_ids, when given, is extended by those that
-        have disassembly and are large enough to hash but could not be."""
+        have disassembly and are large enough to hash but could not be.
+
+        They are hashed in this process unless MINHASH_POOL_INDEXING is set, allow_pool is, and there are
+        at least MINHASH_POOL_INDEXING_MIN_FUNCTIONS of them to hash; then in the worker's hashing pool,
+        in one pack per pool process. Either way the minhashes are the same, though pooled ones come in
+        no particular order. A query passes allow_pool=False: it waits on the result."""
         minhashes = []
         smda_functions = []
         LOGGER.info("Calculating MinHashes: hashing for %d function entries requested.", len(function_entries))
@@ -923,12 +966,14 @@ class Worker(QueueRemoteCallee):
         LOGGER.info("Calculating MinHashes: %d function entries are indexable.", len(smda_functions))
         is_stepping = False
         if smda_functions:
-            if self._minhash_config.MINHASH_POOL_INDEXING:
-                packed_smda_functions = self._groupItems(smda_functions)
+            if self._usesHashingPool(len(smda_functions), allow_pool):
+                pool, processes = self._getHashingPool()
+                # one pack per process: fixed packs of 500 left all but one process idle below 501
+                packed_smda_functions = self._groupItems(smda_functions, packsize=math.ceil(len(smda_functions) / processes))
                 if not progress_reporter.has_total_set():
                     progress_reporter.set_total(len(packed_smda_functions))
                     is_stepping = True
-                with create_process_pool() as pool:
+                try:
                     for result in tqdm.tqdm(
                         pool.imap_unordered(self.minhasher.calculateMinHashesFromStorage, packed_smda_functions),
                         total=len(packed_smda_functions),
@@ -936,6 +981,11 @@ class Worker(QueueRemoteCallee):
                         minhashes.extend(result)
                         if is_stepping:
                             progress_reporter.step()
+                except BaseException:
+                    # a job stopped at its time limit or interrupted: stop the packs still running as
+                    # leaving the pool did when it was started per call, rather than let them finish
+                    self.shutdownHashingPool(terminate=True)
+                    raise
             else:
                 if not progress_reporter.has_total_set():
                     progress_reporter.set_total(len(smda_functions))

@@ -26,7 +26,8 @@ class MatcherQuery(MatcherInterface):
         for function_entry in self._storage.getFunctionsBySampleId(self._sample_entry.sample_id):
             tmp_function_entries_dict[function_entry.function_id] = function_entry
 
-        minhashes = self._worker.calculateMinHashes(tmp_function_entries_dict.values())
+        # never pooled: a query waits on its hashes, and starting pool processes costs more than they save
+        minhashes = self._worker.calculateMinHashes(tmp_function_entries_dict.values(), allow_pool=False)
         for minhash in minhashes:
             tmp_function_entries_dict[minhash.function_id].minhash = minhash.getMinHash()
             tmp_function_entries_dict[minhash.function_id].minhash_shingle_composition = minhash.getComposition()
