@@ -5,6 +5,7 @@ import re
 from typing import TYPE_CHECKING, Any, Dict, Iterable, Iterator, List, Optional, Protocol, Set, Tuple, Union
 
 from packaging import version
+from smda.SmdaConfig import SmdaConfig
 
 from mcrit.config.BandPresets import (
     describeBandProjection,
@@ -13,7 +14,14 @@ from mcrit.config.BandPresets import (
 )
 from mcrit.index.SearchCursor import FullSearchCursor
 from mcrit.index.SearchQueryTree import NodeType
-from mcrit.minhash.EscaperFingerprint import getCompatibilityThresholdsByArchitecture
+from mcrit.minhash.EscaperFingerprint import (
+    PIC_HASH_OLDEST_KEPT_VERSION,
+    PROBED_ARCHITECTURES,
+    getCompatibilityThresholdsByArchitecture,
+    getDeclaredPicHashEscapeVersions,
+    getPicHashThresholdsByArchitecture,
+    getRunningEscaperStamps,
+)
 from mcrit.minhash.MinHash import MinHash
 
 if TYPE_CHECKING:  # pragma: no cover
@@ -45,6 +53,9 @@ BAND_DF_REFERENCE_CUTOFFS = (50, 100, 200, 500, 1000)
 # The largest cutoff a coverage report can be asked about: it is compared against df inside a
 # MongoDB aggregation, and BSON integers are signed 64-bit, so a larger one cannot be encoded.
 BAND_DF_CUTOFF_MAX = 2**63 - 1
+# Why a sample's minhashes are stale, as /status counts them per architecture (#347); a sample counts
+# for the first that applies
+STALE_MINHASH_REASONS = ("not_hashed", "escaper_changed", "older_smda", "shingler_revision")
 
 
 _SHA256_PATTERN = re.compile("[0-9a-fA-F]{64}")
@@ -1268,6 +1279,45 @@ class StorageInterface:
         return version.parse(threshold_version), {architecture: version.parse(value) for architecture, value in by_architecture.items()}
 
     @staticmethod
+    def _parsePicHashThresholds(threshold_version: str) -> Tuple[Any, Dict[str, Any]]:
+        """As _parseThresholds, for PIC hashes: an architecture smda declares a PIC hash escape
+        version for is held to that one instead (#347)."""
+        by_architecture = getPicHashThresholdsByArchitecture(threshold_version)
+        return version.parse(threshold_version), {architecture: version.parse(value) for architecture, value in by_architecture.items()}
+
+    @classmethod
+    def _picHashSmdaVersion(cls, architecture: str, report_version: Optional[str], threshold_version: str) -> str:
+        """The smda whose PIC hashes a sample stored from a report has (#347). smda recomputes those
+        of a report older than the PIC hash escape version it declares for their architecture, and
+        keeps the others as the report states them, though MCRIT may hold them to a later one: such
+        a sample has the report's PIC hashes, which recalculatePicHashes then redoes."""
+        running = SmdaConfig().VERSION
+        reported = cls._stripReportVersionPrefix(report_version)
+        if architecture not in PROBED_ARCHITECTURES or not reported:
+            return running
+        try:
+            reported_version = version.parse(reported)
+        except version.InvalidVersion:
+            return running
+        threshold, by_architecture = cls._parsePicHashThresholds(threshold_version)
+        kept_since = version.parse(getDeclaredPicHashEscapeVersions().get(architecture, PIC_HASH_OLDEST_KEPT_VERSION))
+        return reported if kept_since <= reported_version < by_architecture.get(architecture, threshold) else running
+
+    @staticmethod
+    def _runningEscaperStamps() -> Dict[str, Dict[str, str]]:
+        """The running escaper's stamp of each architecture it has one for (#347): a sample stamped
+        with another probe fingerprint is stale, and one the escaper compatibility threshold calls
+        stale is only if its code hash differs too."""
+        return getRunningEscaperStamps()
+
+    @classmethod
+    def _escaperStamps(cls, smda_version: str) -> Dict[str, Dict[str, str]]:
+        """What setMinHashVersionForSamples stamps a sample of each architecture with: the running
+        escaper's stamp, if the running smda is the one it records; nothing here can tell what
+        another smda's was."""
+        return cls._runningEscaperStamps() if smda_version == SmdaConfig().VERSION else {}
+
+    @staticmethod
     def _isStaleMinHashVersion(recorded_version: Optional[str], threshold) -> bool:
         """A sample's minhashes are stale when the smda that escaped them is older than the
         escaper compatibility threshold, or when no version was recorded at all (#142)."""
@@ -1328,7 +1378,28 @@ class StorageInterface:
     def getSamplesWithStaleMinHashes(self, threshold_version: str) -> List[int]:
         """The samples whose minhashes were escaped by an smda older than the threshold, or
         by an unrecorded one (#142), or computed before a shingler changed for their
-        architecture (#238)."""
+        architecture (#238). Of the samples stamped with the escaper of their architecture, those
+        with another probe fingerprint than the running one are stale too, and those the threshold
+        calls stale are only if their escaper code hash differs as well (#347)."""
+        raise NotImplementedError
+
+    def getStaleMinHashReasonsByArchitecture(self, threshold_version: str) -> Dict[str, Dict[str, int]]:
+        """Per architecture, how many samples getSamplesWithStaleMinHashes answers for each reason,
+        for /status (#347): not_hashed (no smda recorded), escaper_changed (stamped with another
+        probe fingerprint), older_smda (older than the threshold, and not stamped with the running
+        escaper code hash) and shingler_revision. A sample counts for the first of these that
+        applies, so they add up to the stale samples."""
+        raise NotImplementedError
+
+    def stampMinHashEscapers(self) -> int:
+        """Stamp the samples whose minhashes the running smda recorded without an escaper stamp, by
+        the running shingler revision of their architecture, with the running stamp of their
+        architecture, and the pending markers the running smda and shingler revision left likewise
+        (#347); how many stamps it added. Only the smda that hashed a sample can tell its stamp:
+        releases that share an escaper compatibility threshold do not always escape alike, smda
+        4.4.5 changed escaping and it, 4.4.6 and 4.4.7 still declared 1.13.16. A sample another smda
+        hashed is stamped when it is next hashed. MongoDbStorage runs this as it connects;
+        MemoryStorage starts empty."""
         raise NotImplementedError
 
     def countSamplesWithStaleMinHashes(self, threshold_version: str) -> int:

@@ -49,7 +49,7 @@ from mcrit.storage.FunctionEntry import FunctionEntry, checkSubmittedPicHashes, 
 from mcrit.storage.FunctionLabelEntry import FunctionLabelEntry
 from mcrit.storage.MatchingCache import MatchingCache
 from mcrit.storage.SampleEntry import SampleEntry
-from mcrit.storage.StorageInterface import BandDfSkips, BinaryStream, StorageInterface, isSha256
+from mcrit.storage.StorageInterface import STALE_MINHASH_REASONS, BandDfSkips, BinaryStream, StorageInterface, isSha256
 from mcrit.storage.UniqueBlocksResult import UniqueBlocksProgressReporter, blockScore
 
 LOGGER = logging.getLogger(__name__)
@@ -407,6 +407,8 @@ class MongoDbStorage(StorageInterface):
         self._getDb()["samples"].create_index([("architecture", 1), ("picblockhash_version", 1)])
         # and over these two for its shingler revision clause (#238)
         self._getDb()["samples"].create_index([("architecture", 1), ("minhash_shingler_revision", 1)])
+        # and over these for its escaper probe clause, and for stamping the samples the running smda hashed (#347)
+        self._getDb()["samples"].create_index([("architecture", 1), ("minhash_escaper.probe", 1), ("minhash_smda_version", 1)])
         # and the stale-pichash count over these two, the report's version standing in where no stamp exists (#249)
         self._getDb()["samples"].create_index([("pichash_smda_version", 1), ("smda_version", 1)])
         # and the distinct over the reports' versions it builds that count from
@@ -485,6 +487,9 @@ class MongoDbStorage(StorageInterface):
             self._updateDbState()
         stored_unknown_family = self.getFamily(0)
         assert stored_unknown_family is not None and stored_unknown_family.family_name == ""
+        # the samples the running smda hashed before samples recorded its escaper get its stamp (#347);
+        # concurrent starts write the same values, and one with nothing left to stamp costs a query
+        self.stampMinHashEscapers()
 
     def _ensureUniqueFamilyNames(self) -> None:
         """Index family_name as unique, so that ensureFamily's upsert tells atomically whether it created
@@ -1186,7 +1191,7 @@ class MongoDbStorage(StorageInterface):
         function_minhashes = self._getFunctionMinHashesBySampleId(sample_id)
         num_hashed = self._pullBandEntries(function_minhashes)
         self._getDb().functions.update_many({"sample_id": sample_id, "minhash": {"$ne": ""}}, {"$set": {"minhash": "", "minhash_shingle_composition": {}}})
-        self._getDb().samples.update_one({"sample_id": sample_id}, {"$unset": {"minhash_smda_version": "", "minhash_shingler_revision": ""}})
+        self._getDb().samples.update_one({"sample_id": sample_id}, {"$unset": {"minhash_smda_version": "", "minhash_shingler_revision": "", "minhash_escaper": ""}})
         return num_hashed
 
     def setMinHashVersionForSamples(
@@ -1195,21 +1200,51 @@ class MongoDbStorage(StorageInterface):
         query: Dict[str, Any] = {} if sample_ids is None else {"sample_id": {"$in": list(sample_ids)}}
         if except_sample_ids:
             query = {"$and": [query, {"sample_id": {"$nin": list(except_sample_ids)}}]}
-        update: Dict[str, Any] = {"$set": {"minhash_smda_version": smda_version, "minhash_shingler_revision": MINHASH_SHINGLER_REVISION}}
+        # an update pipeline, so that each sample gets the escaper stamp of its own architecture (#347)
+        escaper = self._escaperStampExpression(self._escaperStamps(smda_version))
+        recorded = {"minhash_smda_version": {"$literal": smda_version}, "minhash_shingler_revision": MINHASH_SHINGLER_REVISION, "minhash_escaper": escaper}
+        update: List[Dict[str, Any]] = [{"$set": recorded}]
         if finish_pending:
-            update["$unset"] = {"minhash_pending": ""}
+            update.append({"$unset": "minhash_pending"})
         self._getDb().samples.update_many(query, update)
         if not finish_pending:
             # still pending, now as hashed by this smda and shingler revision
-            pending = {"minhash_pending.smda_version": smda_version, "minhash_pending.shingler_revision": MINHASH_SHINGLER_REVISION}
-            self._getDb().samples.update_many({"$and": [query, {"minhash_pending": {"$exists": True}}]}, {"$set": pending})
+            pending = {
+                "minhash_pending.smda_version": {"$literal": smda_version},
+                "minhash_pending.shingler_revision": MINHASH_SHINGLER_REVISION,
+                "minhash_pending.escaper": escaper,
+            }
+            self._getDb().samples.update_many({"$and": [query, {"minhash_pending": {"$exists": True}}]}, [{"$set": pending}])
+
+    @staticmethod
+    def _escaperStampExpression(stamps: Dict[str, Dict[str, str]]) -> Any:
+        """The stamp of each sample's own architecture, or none, as an update pipeline value."""
+        if not stamps:
+            return "$$REMOVE"
+        branches = [{"case": {"$eq": ["$architecture", architecture]}, "then": {"$literal": stamp}} for architecture, stamp in stamps.items()]
+        return {"$switch": {"branches": branches, "default": "$$REMOVE"}}
+
+    @staticmethod
+    def _escaperQueries(field: str, running: Dict[str, Dict[str, str]]) -> Tuple[Dict[str, Any], Dict[str, Any], Dict[str, Any]]:
+        """The samples whose escaper stamp in field has another probe fingerprint than the running
+        one of their architecture, those whose has the same, or none to compare, and those whose has
+        not the running code hash, or none to compare (#347)."""
+        uncompared = [{field + ".probe": {"$exists": False}}, {"architecture": {"$nin": list(running)}}]
+        probe_changed = [{"architecture": architecture, field + ".probe": {"$exists": True, "$ne": stamp["probe"]}} for architecture, stamp in running.items()]
+        probe_unchanged = [{"architecture": architecture, field + ".probe": stamp["probe"]} for architecture, stamp in running.items()]
+        code_changed = [{"architecture": architecture, field + ".code": {"$ne": stamp["code"]}} for architecture, stamp in running.items()]
+        return {"$or": probe_changed}, {"$or": [*uncompared, *probe_unchanged]}, {"$or": [*uncompared, *code_changed]}
 
     def getSamplesWithPendingMinHashes(self, threshold_version: str) -> List[int]:
         has_marker = {"minhash_pending.smda_version": {"$exists": True}}
         recorded = self._getDb().samples.distinct("minhash_pending.smda_version", has_marker)
         if not recorded:
             return []
-        query = {**self._versionCondition("minhash_pending.smda_version", recorded, threshold_version, stale=False), "minhash_pending.shingler_revision": MINHASH_SHINGLER_REVISION}
+        # compatible when an smda at or above its threshold stored it, or one with the running escaper
+        # code hash, unless its probe fingerprint differs (#347)
+        _probe_changed, probe_unchanged, code_changed = self._escaperQueries("minhash_pending.escaper", self._runningEscaperStamps())
+        stale_version = self._versionCondition("minhash_pending.smda_version", recorded, threshold_version)
+        query = {**has_marker, "$and": [probe_unchanged, {"$nor": [{"$and": [code_changed, stale_version]}]}], "minhash_pending.shingler_revision": MINHASH_SHINGLER_REVISION}
         return sorted(document["sample_id"] for document in self._getDb().samples.find(query, {"sample_id": 1, "_id": 0}))
 
     # the first query for a sample's candidates is this small: before hashing, the first candidate
@@ -1248,19 +1283,96 @@ class MongoDbStorage(StorageInterface):
             return False
         return self._getDb().xcfg.find_one({"_id": {"$in": function_ids}, "_xcfg": {"$nin": ["", "{}", None]}}, {"_id": 1}) is not None
 
-    def _staleMinHashVersionQuery(self, threshold_version: str) -> Dict[str, Any]:
+    def _staleMinHashClauses(self, threshold_version: str) -> Dict[str, Dict[str, Any]]:
+        """The samples whose minhashes are stale, by the reason getStaleMinHashReasonsByArchitecture
+        names for them, in its order."""
         recorded = self._getDb().samples.distinct("minhash_smda_version")
+        probe_changed, _probe_unchanged, code_changed = self._escaperQueries("minhash_escaper", self._runningEscaperStamps())
         stale_revisions = [
             {"architecture": architecture, "$or": [{"minhash_shingler_revision": {"$exists": False}}, {"minhash_shingler_revision": {"$lt": since}}]}
             for architecture, since in SHINGLER_REVISION_SINCE.items()
         ]
-        return {"$or": [{"minhash_smda_version": {"$exists": False}}, self._versionCondition("minhash_smda_version", recorded, threshold_version), *stale_revisions]}
+        clauses = {
+            "not_hashed": {"minhash_smda_version": {"$exists": False}},
+            # the threshold, unless the running escaper code hash vouches for the sample, and its
+            # probe fingerprint regardless (#347)
+            "escaper_changed": probe_changed,
+            "older_smda": {"$and": [code_changed, self._versionCondition("minhash_smda_version", recorded, threshold_version)]},
+            "shingler_revision": {"$or": stale_revisions},
+        }
+        # $or takes no empty list
+        return {reason: clauses[reason] for reason in STALE_MINHASH_REASONS if clauses[reason].get("$or") != []}
 
-    def _versionCondition(self, field: str, recorded_values: List[Any], threshold_version: str, stale: bool = True, as_version=lambda value: value) -> Dict[str, Any]:
-        """The samples whose recorded value of field is stale against threshold_version, or with
-        stale=False compatible with it, each held to its architecture's threshold (#345). Samples
-        carry few distinct recorded values, so those are compared instead of every document."""
+    def _staleMinHashVersionQuery(self, threshold_version: str) -> Dict[str, Any]:
+        return {"$or": list(self._staleMinHashClauses(threshold_version).values())}
+
+    def getStaleMinHashReasonsByArchitecture(self, threshold_version: str) -> Dict[str, Dict[str, int]]:
+        # one pass over the stale samples, each grouped by the first reason that applies; the reasons
+        # restate _staleMinHashClauses as expressions, and shingler_revision is what is left
         threshold, by_architecture = self._parseThresholds(threshold_version)
+        recorded = self._getDb().samples.distinct("minhash_smda_version")
+        running = self._runningEscaperStamps()
+
+        def is_architecture(architecture: str, *conditions: Any) -> Dict[str, Any]:
+            return {"$and": [{"$eq": ["$architecture", architecture]}, *conditions]}
+
+        def stale_versions(limit) -> Dict[str, Any]:
+            return {"$literal": [value for value in recorded if self._isStaleMinHashVersion(value, limit)]}
+
+        stale_version: Any = stale_versions(threshold)
+        if by_architecture:
+            branches = [{"case": {"$eq": ["$architecture", architecture]}, "then": stale_versions(limit)} for architecture, limit in by_architecture.items()]
+            stale_version = {"$switch": {"branches": branches, "default": stale_version}}
+        has_probe = {"$ne": [{"$type": "$minhash_escaper.probe"}, "missing"]}
+        probe_changed = [is_architecture(architecture, has_probe, {"$ne": ["$minhash_escaper.probe", stamp["probe"]]}) for architecture, stamp in running.items()]
+        code_unchanged = [is_architecture(architecture, has_probe, {"$eq": ["$minhash_escaper.code", stamp["code"]]}) for architecture, stamp in running.items()]
+        reason = {
+            "$switch": {
+                "branches": [
+                    {"case": {"$eq": [{"$type": "$minhash_smda_version"}, "missing"]}, "then": "not_hashed"},
+                    {"case": {"$or": probe_changed}, "then": "escaper_changed"},
+                    {"case": {"$and": [{"$not": [{"$or": code_unchanged}]}, {"$in": ["$minhash_smda_version", stale_version]}]}, "then": "older_smda"},
+                ],
+                "default": "shingler_revision",
+            }
+        }
+        pipeline = [
+            {"$match": self._staleMinHashVersionQuery(threshold_version)},
+            # a missing architecture and a null one are one group, as both answer None here
+            {"$group": {"_id": {"architecture": {"$ifNull": ["$architecture", None]}, "reason": reason}, "count": {"$sum": 1}}},
+        ]
+        reasons: Dict[str, Dict[str, int]] = {}
+        for group in self._getDb().samples.aggregate(pipeline):
+            reasons.setdefault(group["_id"]["architecture"], {})[group["_id"]["reason"]] = group["count"]
+        return reasons
+
+    def stampMinHashEscapers(self) -> int:
+        running_version = SmdaConfig().VERSION
+        running = self._runningEscaperStamps()
+        hashed = {"minhash_escaper.probe": {"$exists": False}, "minhash_smda_version": running_version}
+        pending = {"minhash_pending.smda_version": running_version, "minhash_pending.shingler_revision": MINHASH_SHINGLER_REVISION, "minhash_pending.escaper": {"$exists": False}}
+        if not running or self._getDb().samples.find_one({"architecture": {"$in": list(running)}, "$or": [hashed, pending]}, {"_id": 1}) is None:
+            return 0
+        num_stamped = 0
+        for architecture, stamp in running.items():
+            since = SHINGLER_REVISION_SINCE.get(architecture)
+            current_revision = {"minhash_shingler_revision": {"$gte": since}} if since is not None else {}
+            query = {"architecture": architecture, **hashed, **current_revision}
+            num_stamped += self._getDb().samples.update_many(query, {"$set": {"minhash_escaper": stamp}}).modified_count
+            query = {"architecture": architecture, **pending}
+            num_stamped += self._getDb().samples.update_many(query, {"$set": {"minhash_pending.escaper": stamp}}).modified_count
+        if num_stamped:
+            LOGGER.info("Recorded the escaper stamp of %d samples the running smda hashed before samples recorded it.", num_stamped)
+        return num_stamped
+
+    def _versionCondition(
+        self, field: str, recorded_values: List[Any], thresholds: Union[str, Tuple[Any, Dict[str, Any]]], stale: bool = True, as_version=lambda value: value
+    ) -> Dict[str, Any]:
+        """The samples whose recorded value of field is stale against the threshold, or with
+        stale=False compatible with it, each held to its architecture's threshold (#345). Samples
+        carry few distinct recorded values, so those are compared instead of every document.
+        thresholds is a threshold version, or one already parsed with those of the architectures."""
+        threshold, by_architecture = self._parseThresholds(thresholds) if isinstance(thresholds, str) else thresholds
 
         def matching(limit) -> List[Any]:
             return [value for value in recorded_values if self._isStaleMinHashVersion(as_version(value), limit) == stale]
@@ -1310,10 +1422,12 @@ class MongoDbStorage(StorageInterface):
         # distinct answers null for unstamped (or null-stamped) documents, which the other clauses decide
         stamped = [value for value in self._getDb().samples.distinct("pichash_smda_version") if value is not None]
         reported = self._getDb().samples.distinct("smda_version")
+        # the architectures smda declares a PIC hash escape version for are held to that (#347)
+        thresholds = self._parsePicHashThresholds(threshold_version)
         return {
             "$or": [
-                self._versionCondition("pichash_smda_version", stamped, threshold_version),
-                {"pichash_smda_version": None, **self._versionCondition("smda_version", reported, threshold_version, as_version=self._stripReportVersionPrefix)},
+                self._versionCondition("pichash_smda_version", stamped, thresholds),
+                {"pichash_smda_version": None, **self._versionCondition("smda_version", reported, thresholds, as_version=self._stripReportVersionPrefix)},
                 # a report without any smda version, which distinct need not answer as null
                 {"pichash_smda_version": None, "smda_version": None},
             ],
@@ -2036,8 +2150,10 @@ class MongoDbStorage(StorageInterface):
             if not self.getSampleBySha256(smda_report.sha256):
                 family_id, is_family_created = self.ensureFamily(smda_report.family or "")
                 sample_entry = SampleEntry(smda_report, sample_id=self._useCounter("samples"), family_id=family_id, sha256_verified=sha256_verified)
-                # its hashes are computed right here, by the running smda and picblocks
-                if not self._insertSampleDocument({**sample_entry.toDict(), "pichash_smda_version": SmdaConfig().VERSION, "picblockhash_version": PICBLOCKS_VERSION}):
+                # its hashes are computed right here, by the running smda and picblocks, but for PIC
+                # hashes smda keeps as the report states them (#347)
+                pichash_smda_version = self._picHashSmdaVersion(sample_entry.architecture, smda_report.smda_version, self._getPicHashCompatibilityThreshold())
+                if not self._insertSampleDocument({**sample_entry.toDict(), "pichash_smda_version": pichash_smda_version, "picblockhash_version": PICBLOCKS_VERSION}):
                     # another writer stored the same binary since the lookup above. Nothing but the
                     # family can have been written yet: one created here for this sample goes again
                     LOGGER.warning("Sample %s was stored by another writer meanwhile, skipping.", smda_report.sha256)
@@ -2072,6 +2188,9 @@ class MongoDbStorage(StorageInterface):
                 # only once its functions are all written: finishing the sample earlier would record
                 # it as hashed and drop disassembly that is still to be hashed
                 pending = {"smda_version": SmdaConfig().VERSION, "shingler_revision": MINHASH_SHINGLER_REVISION}
+                escaper = self._escaperStamps(SmdaConfig().VERSION).get(sample_entry.architecture)
+                if escaper:
+                    pending["escaper"] = escaper
                 self._getDb().samples.update_one({"sample_id": sample_entry.sample_id}, {"$set": {"minhash_pending": pending}})
                 self._updateDbState()
             else:

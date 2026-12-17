@@ -377,7 +377,9 @@ class Worker(QueueRemoteCallee):
 
         recalculateMinHashes drops every band collection and rehashes everything; this walks
         the samples whose recorded minhash smda version is older than the escaper compatibility
-        threshold (or unrecorded), or whose shingler revision is older than
+        threshold (or unrecorded) and not stamped with the running escaper code hash, or stamped
+        with another escaper probe fingerprint than the running one (#347), or whose shingler
+        revision is older than
         SHINGLER_REVISION_SINCE names for their architecture, pulls their band entries, rehashes
         them and records the running version, so the index stays serving throughout and a killed
         run costs one sample.
@@ -527,7 +529,8 @@ class Worker(QueueRemoteCallee):
         or overlapping run finishes the same samples, and so does one for a sample with nothing
         large enough to hash. A sample repairMinHashes or recalculateMinHashes rehashed stays
         pending until then, as neither drops disassembly. Only samples stored by an smda at or above
-        the escaper compatibility threshold and by the running shingler revision count: minhashes
+        the escaper compatibility threshold or with the running escaper code hash, unless with
+        another escaper probe fingerprint (#347), and by the running shingler revision count: minhashes
         written across an incompatible upgrade, like those of an import or of a sample stored before
         the marker existed, are left to repairMinHashes.
         """

@@ -19,7 +19,16 @@ from mcrit.index.SearchCursor import FullSearchCursor, MinimalSearchCursor, sort
 from mcrit.index.SearchQueryParser import SearchQueryParser
 from mcrit.libs.utility import MAX_DECOMPRESSION_RATIO, MIN_IMPORT_DECOMPRESSED_SIZE, compress_encode, compress_encode_fragments, decompress_decode
 from mcrit.matchers.MatcherQueryFunction import MatcherQueryFunction
-from mcrit.minhash.EscaperFingerprint import FINGERPRINT_UNAVAILABLE, getCompatibilityThresholdsByArchitecture, getEscaperFingerprint, getEscaperFingerprints
+from mcrit.minhash.EscaperFingerprint import (
+    FINGERPRINT_UNAVAILABLE,
+    PROBED_ARCHITECTURES,
+    getCompatibilityThresholdsByArchitecture,
+    getEscaperFingerprint,
+    getEscaperFingerprints,
+    getPicHashEscapeVersions,
+    getPicHashThresholdsByArchitecture,
+    getRunningEscaperStamps,
+)
 from mcrit.minhash.MinHash import MinHash
 from mcrit.minhash.MinHasher import MinHasher
 from mcrit.queue.QueueFactory import QueueFactory
@@ -29,6 +38,7 @@ from mcrit.storage.FunctionEntry import FunctionEntry
 from mcrit.storage.MatchedFunctionEntry import MatchedFunctionEntry
 from mcrit.storage.SampleEntry import TIMESTAMP_FORMAT, SampleEntry
 from mcrit.storage.StorageFactory import StorageFactory
+from mcrit.storage.StorageInterface import STALE_MINHASH_REASONS
 from mcrit.Worker import Worker
 
 logging.basicConfig(level=logging.INFO)
@@ -1168,8 +1178,33 @@ class MinHashIndex(QueueRemoteCaller(Worker)):
         threshold = Worker.getMinHashCompatibilityThreshold()
         status["status"]["minhash_compatibility_threshold"] = threshold
         # the architectures whose escaping the change behind it left alone, held to an older one (#345)
-        status["status"]["minhash_compatibility_by_architecture"] = getCompatibilityThresholdsByArchitecture(threshold)
-        status["status"]["num_samples_with_stale_minhashes"] = storage.countSamplesWithStaleMinHashes(threshold)
+        minhash_thresholds = getCompatibilityThresholdsByArchitecture(threshold)
+        status["status"]["minhash_compatibility_by_architecture"] = minhash_thresholds
+        # per architecture, what decides that its samples are stale, and why those that are (#347);
+        # their total in the same pass, as counting it apart would read the stale samples twice
+        stamps = getRunningEscaperStamps()
+        pichash_thresholds = getPicHashThresholdsByArchitecture(threshold)
+        pichash_escape_versions = getPicHashEscapeVersions()
+        stale_reasons = storage.getStaleMinHashReasonsByArchitecture(threshold)
+        status["status"]["num_samples_with_stale_minhashes"] = sum(sum(counts.values()) for counts in stale_reasons.values())
+
+        def countReasons(architectures) -> Dict[str, int]:
+            return {reason: sum(stale_reasons.get(architecture, {}).get(reason, 0) for architecture in architectures) for reason in STALE_MINHASH_REASONS}
+
+        staleness = {
+            architecture: {
+                "escaper_fingerprint": stamps.get(architecture, {}).get("probe", FINGERPRINT_UNAVAILABLE),
+                "escaper_code_hash": stamps.get(architecture, {}).get("code", FINGERPRINT_UNAVAILABLE),
+                "minhash_threshold": minhash_thresholds.get(architecture, threshold),
+                "pichash_threshold": pichash_thresholds.get(architecture, threshold),
+                "pichash_threshold_source": "smda PIC hash escape version" if architecture in pichash_escape_versions else "escaper compatibility",
+                "num_samples_with_stale_minhashes": countReasons([architecture]),
+            }
+            for architecture in PROBED_ARCHITECTURES
+        }
+        # samples of no architecture, or of one MCRIT has no escaper probe for, held to the threshold
+        staleness["other"] = {"num_samples_with_stale_minhashes": countReasons([architecture for architecture in stale_reasons if architecture not in PROBED_ARCHITECTURES])}
+        status["status"]["staleness_by_architecture"] = staleness
         # how many non-Intel samples' block hashes were escaped as Intel code; recalculatePicHashes redoes them (#240)
         num_stale_picblockhash_samples = storage.countSamplesWithStalePicBlockHashes()
         if num_stale_picblockhash_samples is not None:
