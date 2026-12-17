@@ -19,7 +19,7 @@ from mcrit.index.SearchCursor import FullSearchCursor, MinimalSearchCursor, sort
 from mcrit.index.SearchQueryParser import SearchQueryParser
 from mcrit.libs.utility import MAX_DECOMPRESSION_RATIO, MIN_IMPORT_DECOMPRESSED_SIZE, compress_encode, compress_encode_fragments, decompress_decode
 from mcrit.matchers.MatcherQueryFunction import MatcherQueryFunction
-from mcrit.minhash.EscaperFingerprint import FINGERPRINT_UNAVAILABLE, getEscaperFingerprint, getEscaperFingerprints
+from mcrit.minhash.EscaperFingerprint import FINGERPRINT_UNAVAILABLE, getCompatibilityThresholdsByArchitecture, getEscaperFingerprint, getEscaperFingerprints
 from mcrit.minhash.MinHash import MinHash
 from mcrit.minhash.MinHasher import MinHasher
 from mcrit.queue.QueueFactory import QueueFactory
@@ -1172,6 +1172,8 @@ class MinHashIndex(QueueRemoteCaller(Worker)):
         # how many samples' minhashes an older escaper produced; repairMinHashes rehashes them (#142)
         threshold = Worker.getMinHashCompatibilityThreshold()
         status["status"]["minhash_compatibility_threshold"] = threshold
+        # the architectures whose escaping the change behind it left alone, held to an older one (#345)
+        status["status"]["minhash_compatibility_by_architecture"] = getCompatibilityThresholdsByArchitecture(threshold)
         status["status"]["num_samples_with_stale_minhashes"] = storage.countSamplesWithStaleMinHashes(threshold)
         # how many non-Intel samples' block hashes were escaped as Intel code; recalculatePicHashes redoes them (#240)
         num_stale_picblockhash_samples = storage.countSamplesWithStalePicBlockHashes()
