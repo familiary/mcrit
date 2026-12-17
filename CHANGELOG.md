@@ -15,6 +15,15 @@ reasoning is still at hand, rather than reconstructing it from the commit log at
 
 ## [Unreleased]
 
+### Changed
+
+- **Responses are serialised by `json.dumps` ([familiary/mcrit#328]).** bson's `json_util` now
+  encodes only what JSON cannot hold itself - the ObjectIds and datetimes of job documents, bytes -
+  instead of first copying the whole payload to find them, and a payload holding a NaN or an
+  infinity is still encoded by `json_util` alone. The bytes sent are the same; a response of a
+  million tuples, the shape of a PicHash query, took 3.9 s to serialise and takes 0.39 s. Job
+  listings, which are mostly BSON values, gain little. A bson `Code` value would lose its
+  `{"$code": ...}` wrapper; MCRIT stores none.
 ### Fixed
 
 - **Minhashes and pichashes are stale by their own architecture's escaping (#345).** smda declares
@@ -2397,6 +2406,7 @@ date, the version, and what changed.
 [mcritweb#59]: https://github.com/fkie-cad/mcritweb/issues/59
 [mcritweb#76]: https://github.com/fkie-cad/mcritweb/issues/76
 [familiary/mcritweb#55]: https://github.com/familiary/mcritweb/issues/55
+[familiary/mcrit#328]: https://github.com/familiary/mcrit/issues/328
 [#42]: https://github.com/danielplohmann/mcrit/issues/42
 [#207]: https://github.com/danielplohmann/mcrit/issues/207
 [#210]: https://github.com/danielplohmann/mcrit/issues/210
