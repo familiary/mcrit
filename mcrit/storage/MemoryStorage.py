@@ -1371,6 +1371,11 @@ class MemoryStorage(StorageInterface):
     def isBandDfIndexComplete(self) -> bool:
         return True
 
+    def rebuildPicHashCountIndex(self, progress_reporter=None) -> int:
+        # MINHASH_PICHASH_MAX_MATCHES reads the length of the in-memory holder set, so there are
+        # no stored counts to rebuild here
+        return 0
+
     # getCandidatesForMinHash skips a posting list longer than the cutoff (#217), so the coverage
     # report's numbers are what this backend's lookup skips too
     APPLIES_BAND_DF_CUTOFF = True

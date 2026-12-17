@@ -117,6 +117,24 @@ class TestCLI(unittest.TestCase):
             self.assertIn(b"second.exe", printed.getvalue())
             self.assertIn(b"\\udcef\\udcf0\\udce8\\udcec\\udce5\\udcf0.exe", printed.getvalue())
 
+    def testRebuildSchedulesTheNamedIndexRebuild(self):
+        from mcrit.client.McritClient import McritClient
+        from mcrit.client.McritConsole import REBUILD_METHODS
+
+        for index, method in REBUILD_METHODS.items():
+            with self.subTest(index=index):
+                self.assertTrue(callable(getattr(McritClient, method, None)))
+                console = McritConsole()
+                console.client = MagicMock()
+                getattr(console.client, method).return_value = "0" * 24
+                stdout = io.StringIO()
+                with contextlib.redirect_stdout(stdout):
+                    console._handle_rebuild(console.parser.parse_args(["client", "rebuild", index]))
+                getattr(console.client, method).assert_called_once_with()
+                self.assertEqual("Scheduled job %s.\n" % ("0" * 24), stdout.getvalue())
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            McritConsole().parser.parse_args(["client", "rebuild", "pichash"])
+
     def testServerTextIsPrintedWithControlCharactersEscaped(self):
         # family names, versions, filenames and job parameters are free text other API users store
         sequences = "\x1b]0;title\x07\r\x1b[2K\x1b[8m\x9b\n"

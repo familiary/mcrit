@@ -252,6 +252,16 @@ def submitViaSubprocess(args, filepath):
 ### Main Processing
 
 
+# `client rebuild <index>`: the client method behind each GET /rebuild_* route
+REBUILD_METHODS = {
+    "band_df": "rebuildBandDfIndex",
+    "function_range": "rebuildFunctionRangeIndex",
+    "index": "rebuildIndex",
+    "picblockhash": "rebuildPicBlockHashIndex",
+    "pichash_count": "rebuildPicHashCountIndex",
+}
+
+
 class McritConsole:
     def __init__(self) -> None:
         self.parser = argparse.ArgumentParser(description="Console interaction with MCRIT.")
@@ -307,6 +317,8 @@ class McritConsole:
         client_search.add_argument("search_term", type=str, help="Conduct a search with a given <search_term>.")
         client_queue = subparser_client.add_parser("queue", help="Inspection of the current processing queue.")
         client_queue.add_argument("--filter", type=str, help="Filter queue entries with this term.")
+        client_rebuild = subparser_client.add_parser("rebuild", help="Schedule a job that rebuilds one of the storage's indexes.")
+        client_rebuild.add_argument("index", choices=sorted(REBUILD_METHODS), help="The index to rebuild.")
 
     def run(self):
         ARGS = self.parser.parse_args()
@@ -339,6 +351,8 @@ class McritConsole:
             self._handle_query(ARGS)
         elif ARGS.client_command == "submit":
             self._handle_submit(ARGS)
+        elif ARGS.client_command == "rebuild":
+            self._handle_rebuild(ARGS)
         else:
             print(self.parser_client.print_help())
 
@@ -402,6 +416,10 @@ class McritConsole:
             method = entry.parameters
             progress = entry.progress
             print(printable(f"{job_id} {result_id} | {created} {started} {finished} | {method} - {progress}"))
+
+    def _handle_rebuild(self, args):
+        job_id = getattr(self.client, REBUILD_METHODS[args.index])()
+        print(f"Scheduled job {printable(job_id)}." if job_id else "Failed to schedule the rebuild.")
 
     def _handle_query(self, args):
         # run a number of sanity checks first

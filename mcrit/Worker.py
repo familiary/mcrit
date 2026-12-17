@@ -328,6 +328,11 @@ class Worker(QueueRemoteCallee):
 
     # Reports PROGRESS
     @Remote(progress=True)
+    def rebuildPicHashCountIndex(self, progress_reporter=NoProgressReporter()):
+        return self._storage.rebuildPicHashCountIndex(progress_reporter=progress_reporter)
+
+    # Reports PROGRESS
+    @Remote(progress=True)
     def getBandDfCutoffCoverage(self, band_df_cutoff=None, progress_reporter=NoProgressReporter()):
         """What STORAGE_BAND_DF_CUTOFF (or band_df_cutoff) skips, per band and in total (#201).
 

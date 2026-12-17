@@ -356,6 +356,13 @@ class McritClient:
             return self._passthrough(response)
         return self._handle(response)
 
+    def rebuildPicHashCountIndex(self) -> Optional[str]:
+        """GET /rebuild_pichash_count_index: schedule a job that recounts how many functions hold each pichash, the counts MINHASH_PICHASH_MAX_MATCHES caps by. Answers the job id."""
+        response = self._session.get(f"{self.mcrit_server}/rebuild_pichash_count_index", headers=self.headers, timeout=self.timeout)
+        if self.raw:
+            return self._passthrough(response)
+        return self._handle(response)
+
     def requestBandDfCutoffCoverage(self, band_df_cutoff: Optional[int] = None) -> Optional[str]:
         """GET /band_df_cutoff_coverage: schedule a job that measures what STORAGE_BAND_DF_CUTOFF skips - band hashes and postings over the cutoff, per band and in total (#201); ``band_df_cutoff`` evaluates another cutoff than the configured one. Answers the job id; the job's result is the coverage report."""
         params = {} if band_df_cutoff is None else {"band_df_cutoff": band_df_cutoff}

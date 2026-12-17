@@ -194,9 +194,9 @@ class ClientModesTest(unittest.TestCase):
     def test_the_rebuild_endpoints_raise_through_the_client_mode(self):
         """rebuildFunctionRangeIndex and rebuildBandDfIndex were written before the modes and
         handed their response to handle_response directly, so they answered None however the
-        client was built."""
+        client was built. rebuildPicHashCountIndex is held to the same."""
         client = McritClient("http://mcrit.test", raise_client_errors=True, raise_server_errors=True)
-        for method in ("rebuildFunctionRangeIndex", "rebuildBandDfIndex"):
+        for method in ("rebuildFunctionRangeIndex", "rebuildBandDfIndex", "rebuildPicHashCountIndex"):
             with self.subTest(method=method):
                 with patch("mcrit.client.McritClient.requests.Session.get", return_value=answer(500, FAILED)):
                     with self.assertRaises(McritServerError):

@@ -33,6 +33,7 @@ JOB_SCHEDULING_GET_ROUTES = {
     "/rebuild_picblockhash_index",
     "/rebuild_function_range_index",
     "/rebuild_band_df_index",
+    "/rebuild_pichash_count_index",
     "/band_df_cutoff_coverage",
     "/recalculate_pichashes",
     "/recalculate_minhashes",
@@ -234,6 +235,7 @@ def get_app():
     _app.add_route("/rebuild_picblockhash_index", status_resource, suffix="rebuild_picblockhash_index")  # get
     _app.add_route("/rebuild_function_range_index", status_resource, suffix="rebuild_function_range_index")  # get
     _app.add_route("/rebuild_band_df_index", status_resource, suffix="rebuild_band_df_index")  # get
+    _app.add_route("/rebuild_pichash_count_index", status_resource, suffix="rebuild_pichash_count_index")  # get
     # schedule a job that measures what STORAGE_BAND_DF_CUTOFF skips, from the (band_hash, df) index (#201)
     _app.add_route("/band_df_cutoff_coverage", status_resource, suffix="band_df_cutoff_coverage")  # get
     _app.add_route("/recalculate_pichashes", status_resource, suffix="recalculate_pichashes")  # get
