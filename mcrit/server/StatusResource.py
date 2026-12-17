@@ -209,6 +209,14 @@ class StatusResource:
         return
 
     @timing
+    def on_post_rebuild_function_tag_index(self, req, resp):
+        """Schedule a job that builds the index of function tags (#53) if it is missing; run it once after upgrading to tags. Answers the job id."""
+        job_id = self.index.rebuildFunctionTagIndex(force_recalculation=True)
+        resp.data = jsonify({"status": "successful", "data": job_id})
+        db_log_msg(self.index, req, "StatusResource.on_post_rebuild_function_tag_index - success.")
+        return
+
+    @timing
     def on_get_recalculate_pichashes(self, req, resp):
         """Schedule a job that recalculates the pichashes of every sample hashed with an older smda. Answers the job id."""
         index_report = self.index.recalculatePicHashes(force_recalculation=True, username=get_username(req))

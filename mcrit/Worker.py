@@ -316,6 +316,10 @@ class Worker(QueueRemoteCallee):
     def rebuildPicBlockHashIndex(self, progress_reporter=NoProgressReporter()):
         return self._storage.rebuildPicBlockHashIndex(progress_reporter=progress_reporter)
 
+    @Remote()
+    def rebuildFunctionTagIndex(self):
+        return self._storage.rebuildFunctionTagIndex()
+
     # Reports PROGRESS
     @Remote(progress=True)
     def rebuildFunctionRangeIndex(self, progress_reporter=NoProgressReporter()):

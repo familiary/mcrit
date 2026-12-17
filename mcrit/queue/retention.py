@@ -19,6 +19,7 @@ TRANSIENT_JOB_METHODS = frozenset(
         "modifySample",
         "rebuildBandDfIndex",
         "rebuildFunctionRangeIndex",
+        "rebuildFunctionTagIndex",
         "rebuildIndex",
         "rebuildPicBlockHashIndex",
         "recalculateMinHashes",

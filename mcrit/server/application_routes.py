@@ -18,6 +18,7 @@ from .MatchResource import MatchResource
 from .QueryResource import QueryResource
 from .SampleResource import SampleResource
 from .StatusResource import StatusResource
+from .TagResource import TagResource
 from .utils import jsonify
 
 # Only do basicConfig if no handlers have been configured
@@ -204,6 +205,7 @@ def get_app():
     block_resource = BlocksResource(index)
     query_resource = QueryResource(index)
     job_resource = JobResource(index)
+    tag_resource = TagResource(index)
 
     _app = falcon.App(middleware=[CrossSiteRequestMiddleware(), AuthMiddleware(), RepeatedParameterMiddleware()])
     _app.req_options.strip_url_path_trailing_slash = True
@@ -234,6 +236,9 @@ def get_app():
     _app.add_route("/rebuild_picblockhash_index", status_resource, suffix="rebuild_picblockhash_index")  # get
     _app.add_route("/rebuild_function_range_index", status_resource, suffix="rebuild_function_range_index")  # get
     _app.add_route("/rebuild_band_df_index", status_resource, suffix="rebuild_band_df_index")  # get
+    # schedule a job that builds the functions' tags index (#53), once after upgrading: the first
+    # build reads every function, so it is not done at every server and worker start
+    _app.add_route("/rebuild_function_tag_index", status_resource, suffix="rebuild_function_tag_index")  # post
     # schedule a job that measures what STORAGE_BAND_DF_CUTOFF skips, from the (band_hash, df) index (#201)
     _app.add_route("/band_df_cutoff_coverage", status_resource, suffix="band_df_cutoff_coverage")  # get
     _app.add_route("/recalculate_pichashes", status_resource, suffix="recalculate_pichashes")  # get
@@ -276,6 +281,13 @@ def get_app():
 
     _app.add_route("/functions", function_resource, suffix="collection")
     _app.add_route("/functions/{function_id:int}", function_resource)
+
+    # tags (#53): POST adds, DELETE removes the tags named in a JSON body {"tags": [...]}
+    _app.add_route("/families/{family_id:int}/tags", TagResource(index, "family"))
+    _app.add_route("/samples/{sample_id:int}/tags", TagResource(index, "sample"))
+    _app.add_route("/functions/{function_id:int}/tags", TagResource(index, "function"))
+    # GET with ?entity=family|sample|function: the distinct tags and how many entities carry each
+    _app.add_route("/tags", tag_resource, suffix="collection")
 
     _app.add_route("/matches/sample/{sample_id:int}", match_resource, suffix="sample")
     _app.add_route("/matches/sample/cross/{sample_ids}", match_resource, suffix="sample_cross")

@@ -9,6 +9,7 @@ import requests
 from smda.common.SmdaReport import SmdaReport
 from smda.Disassembler import Disassembler
 
+from mcrit.libs.tags import checkTagEntity
 from mcrit.queue.LocalQueue import Job
 from mcrit.storage.FamilyEntry import FamilyEntry
 from mcrit.storage.FunctionEntry import FunctionEntry
@@ -374,6 +375,13 @@ class McritClient:
     def recomputeFamilyStats(self) -> Optional[str]:
         """POST /recompute_family_stats: schedule a job that sets every family's sample/function counters from the collections (#151). Answers the job id."""
         response = self._session.post(f"{self.mcrit_server}/recompute_family_stats", headers=self.headers, timeout=self.timeout)
+        if self.raw:
+            return self._passthrough(response)
+        return self._handle(response)
+
+    def rebuildFunctionTagIndex(self) -> Optional[str]:
+        """POST /rebuild_function_tag_index: schedule a job that builds the index of function tags if it is missing (#53); run once after upgrading. Answers the job id."""
+        response = self._session.post(f"{self.mcrit_server}/rebuild_function_tag_index", headers=self.headers, timeout=self.timeout)
         if self.raw:
             return self._passthrough(response)
         return self._handle(response)
@@ -744,6 +752,60 @@ class McritClient:
         if self.raw:
             return self._passthrough(response)
         return self._handle(response)
+
+    ###########################################
+    ### Tags
+    ###########################################
+
+    _TAG_ROUTES = {"family": "families", "sample": "samples", "function": "functions"}
+
+    def _tagsBody(self, entity: str, tags: Union[str, Iterable[str]]) -> Dict[str, List[str]]:
+        """The JSON body of a tag change; a single string is one tag, not its characters."""
+        checkTagEntity(entity)
+        return {"tags": [tags] if isinstance(tags, str) else list(tags)}
+
+    def addTags(self, entity: str, entity_id: int, tags: Union[str, Iterable[str]]) -> Optional[List[str]]:
+        """
+        Add <tags> to the family, sample or function (<entity>) <entity_id>; tags it carries already are kept once (#53)
+        Answers the entity's tags after the change
+        """
+        body = self._tagsBody(entity, tags)
+        response = self._session.post(f"{self.mcrit_server}/{self._TAG_ROUTES[entity]}/{int(entity_id)}/tags", json=body, headers=self.headers, timeout=self.timeout)
+        if self.raw:
+            return self._passthrough(response)
+        data = self._handle(response)
+        if data is not None:
+            return data["tags"]
+
+    def removeTags(self, entity: str, entity_id: int, tags: Union[str, Iterable[str]]) -> Optional[List[str]]:
+        """
+        Remove <tags> from the family, sample or function (<entity>) <entity_id>; tags it does not carry are ignored (#53)
+        Answers the entity's tags after the change
+        """
+        tags = self._tagsBody(entity, tags)["tags"]
+        # sent comma-separated in the query string; a comma inside a tag would split it into others
+        if any(not isinstance(tag, str) or "," in tag for tag in tags):
+            raise ValueError("a tag is a string and holds no comma.")
+        response = self._session.delete(
+            f"{self.mcrit_server}/{self._TAG_ROUTES[entity]}/{int(entity_id)}/tags", params={"tags": ",".join(tags)}, headers=self.headers, timeout=self.timeout
+        )
+        if self.raw:
+            return self._passthrough(response)
+        data = self._handle(response)
+        if data is not None:
+            return data["tags"]
+
+    def getTags(self, entity: str) -> Optional[Dict[str, int]]:
+        """
+        The distinct tags on families, samples or functions (<entity>), each with the number of entities carrying it (#53)
+        """
+        checkTagEntity(entity)
+        response = self._session.get(f"{self.mcrit_server}/tags", params={"entity": entity}, headers=self.headers, timeout=self.timeout)
+        if self.raw:
+            return self._passthrough(response)
+        data = self._handle(response)
+        if data is not None:
+            return data["tags"]
 
     ###########################################
     ### Matching
