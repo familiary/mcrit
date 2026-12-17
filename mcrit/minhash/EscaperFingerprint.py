@@ -248,6 +248,23 @@ ESCAPER_PROBE_INSTRUCTIONS: Dict[str, List[List]] = {
 PROBED_ARCHITECTURES = tuple(ESCAPER_PROBE_INSTRUCTIONS)
 
 
+# smda declares one ESCAPER_DOWNWARD_COMPATIBILITY for every architecture, so a change to one escaper
+# would make the minhashes and pichashes of all the others stale too (#345). Keyed by that value:
+# the architectures its change left alone, each with the release its escaping is unchanged since.
+# An architecture not listed, and every architecture under a value not listed, take the value
+# itself. A test checks the listed ones against the fingerprints of their escaping.
+ESCAPER_COMPATIBILITY_BY_ARCHITECTURE: Dict[str, Dict[str, str]] = {
+    # 5.0.2 grouped ARM NEON mnemonics by their operands; the others escape as since 4.4.5
+    "5.0.2": {"intel": "4.4.5", "aarch64": "4.4.5", "cil": "4.4.5", "dalvik": "4.4.5"},
+}
+
+
+def getCompatibilityThresholdsByArchitecture(threshold_version: str) -> Dict[str, str]:
+    """The architectures whose escaping is compatible further back than threshold_version, with
+    the oldest smda they are compatible with; every other architecture is held to the threshold."""
+    return dict(ESCAPER_COMPATIBILITY_BY_ARCHITECTURE.get(threshold_version, {}))
+
+
 def getEscapedProbe(architecture: str = "intel") -> List[str]:
     """Escape the probe instructions exactly as EscapedBlockShingler does, one line each."""
     instructions = ESCAPER_PROBE_INSTRUCTIONS.get(architecture)
