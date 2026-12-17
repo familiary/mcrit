@@ -4,12 +4,16 @@ import logging
 import unittest
 from unittest.mock import patch
 
+from packaging import version
 from smda.common.SmdaFunction import SmdaFunction
 from smda.common.SmdaInstruction import SmdaInstruction
+from smda.SmdaConfig import SmdaConfig
 
 from mcrit.minhash.EscaperFingerprint import (
+    ESCAPER_COMPATIBILITY_BY_ARCHITECTURE,
     ESCAPER_PROBE_INSTRUCTIONS,
     FINGERPRINT_UNAVAILABLE,
+    getCompatibilityThresholdsByArchitecture,
     getEscapedProbe,
     getEscaperFingerprint,
     getEscaperFingerprints,
@@ -21,6 +25,12 @@ logging.disable(logging.CRITICAL)
 
 # an smda without an ARM (A32/Thumb) escaper fingerprints ARM as unavailable
 SMDA_ESCAPES_ARM = SmdaFunction.getInstructionEscaper("arm") is not None
+
+# the fingerprints of the escaping an architecture has had since a release, as recorded (#345): those
+# since 4.4.5 under smda 4.11.0, the last release before 5.0.2 raised the threshold for ARM alone
+KNOWN_ESCAPING = {
+    "4.4.5": {"intel": "110c9d152232a2e6", "aarch64": "3ec83d52504cff67", "cil": "d9a8588e0ec32ad7", "dalvik": "9ab8f754c35aba3f"},
+}
 
 
 class EscaperFingerprintTestSuite(unittest.TestCase):
@@ -134,6 +144,31 @@ class EscaperFingerprintTestSuite(unittest.TestCase):
             self.assertTrue(group, "probe instruction lost its mnemonic group: %r" % (instruction_list,))
             # exercising getEscapedOperands per entry too, so an exception names its culprit here
             instruction.getEscapedOperands(escaper)
+
+
+class CompatibilityThresholdsByArchitectureTestSuite(unittest.TestCase):
+    """#345: an architecture held to an older threshold than the one smda declares has to escape
+    as it did back then"""
+
+    def testEveryOlderThresholdIsBelowItsKeyAndHasKnownEscaping(self):
+        for declared, older in ESCAPER_COMPATIBILITY_BY_ARCHITECTURE.items():
+            for architecture, since in older.items():
+                self.assertLess(version.parse(since), version.parse(declared))
+                self.assertIn(architecture, KNOWN_ESCAPING[since])
+
+    def testTheRunningSmdaEscapesAsTheOlderThresholdsSay(self):
+        declared = getattr(SmdaConfig(), "ESCAPER_DOWNWARD_COMPATIBILITY", None)
+        older = getCompatibilityThresholdsByArchitecture(declared) if declared else {}
+        if not older:
+            self.skipTest("the running smda declares a threshold that holds every architecture")
+        fingerprints = getEscaperFingerprints(tuple(older))
+        for architecture, since in older.items():
+            self.assertEqual(KNOWN_ESCAPING[since][architecture], fingerprints[architecture], architecture)
+
+    def testAnUnknownThresholdHoldsEveryArchitecture(self):
+        self.assertEqual({}, getCompatibilityThresholdsByArchitecture("4.4.5"))
+        self.assertEqual({}, getCompatibilityThresholdsByArchitecture("9.9.9"))
+        self.assertNotIn("arm", getCompatibilityThresholdsByArchitecture("5.0.2"))
 
 
 if __name__ == "__main__":

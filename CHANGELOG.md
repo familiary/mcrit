@@ -22,6 +22,16 @@ reasoning is still at hand, rather than reconstructing it from the commit log at
   still carried a score from an earlier call could be passed over and keep that stale score: on
   `tests/example_matching_report.json`, 330 of 661 results on a second call. It now scores every
   match, then sorts once instead of once per match, which is what made it crawl on large reports.
+- **Minhashes and pichashes are stale by their own architecture's escaping (#345).** smda declares
+  one `ESCAPER_DOWNWARD_COMPATIBILITY` for all escapers, and 5.0.2 raised it from 4.4.5 for an ARM
+  change alone, so under smda 5.0.2 or newer every sample an older smda hashed counted as stale:
+  `/status` reported the whole corpus, `repairMinHashes` and `recalculatePicHashes` redid it for
+  identical results, and samples still pending at the upgrade were left to `repairMinHashes`.
+  MCRIT now knows, for each value smda declares, the architectures its change left alone: under
+  5.0.2, Intel, AArch64, CIL and Dalvik samples are held to 4.4.5 and only ARM ones to 5.0.2, which
+  `/status` shows as `minhash_compatibility_by_architecture`. A value MCRIT does not know holds
+  every architecture to it, as before. A test checks that the running smda still escapes those
+  architectures as their 4.4.5 fingerprints say.
 
 ## [1.18.0] - 2026-12-16
 
