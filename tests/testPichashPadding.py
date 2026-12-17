@@ -259,6 +259,19 @@ class PichashPaddingTest(TestCase):
         self.assertEqual(set(), set(self.storage.findFunctionByString(parser.parse("pichash:<0x99"), max_num_results=1000)))
         self.assertEqual(set(pichashes), set(self.storage.findFunctionByString(parser.parse("pichash:>=0x0"), max_num_results=1000)))
 
+    def test_a_plain_term_beside_a_range_condition_is_answered_when_padded(self):
+        # the plain-term search (#301) transpiles its two parts itself and has to know the width too
+        parser = SearchQueryParser()
+        entries = self.storage.getFunctionsBySampleId(self.sample_id)
+        pivot = sorted(fe.pichash for fe in entries)[len(entries) // 2]
+        renamed, named = sorted(fe.function_id for fe in entries if fe.pichash < pivot)[:2]
+        # one found by a label its name no longer holds, one by its name
+        self.storage.modifyFunction(renamed, {"function_name": "qz_old_name"}, username="alice")
+        self.storage.modifyFunction(renamed, {"function_name": "plain_now"}, username="alice")
+        self.storage.modifyFunction(named, {"function_name": "qz_named"}, username="alice")
+        found = self.storage.findFunctionByString(parser.parse("pichash:<%s qz_" % hex(pivot)), max_num_results=1000)
+        self.assertEqual({renamed, named}, set(found))
+
     def test_a_pichash_sorted_function_search_pages_in_numeric_order(self):
         index = MinHashIndex(self.config)
         expected = [document["function_id"] for document in sorted(self.functions, key=lambda d: (int(d["_pichash"], 16), d["function_id"]))]
