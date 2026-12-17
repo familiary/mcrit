@@ -523,7 +523,13 @@ class McritConsole:
             print(f"SKIPPING: {filepath} - SMDA found no functions.")
             return
         print(smda_report)
-        self.client.addReport(smda_report)
+        try:
+            self.client.addReport(smda_report)
+        finally:
+            # a dir or recursive submission disassembles one file after another in this process;
+            # released, each report is freed as soon as it is sent rather than at the next full
+            # collector pass (#324)
+            smda_report.release()
 
     def _handle_submit_file(self, args):
         smda_report = None

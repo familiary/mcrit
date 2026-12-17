@@ -43,7 +43,8 @@ dependencies = [
     "rapidfuzz",
     "requests",
     "scipy",
-    "smda>=4.2.13",
+    # 5.1.1 adds SmdaReport.release(), called once a report is stored (#324)
+    "smda>=5.1.1",
     "tqdm",
     "waitress",
     "werkzeug",

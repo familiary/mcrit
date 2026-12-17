@@ -782,7 +782,12 @@ class MinHashIndex(QueueRemoteCaller(Worker)):
 
     def addReportJson(self, report_json, calculate_hashes=True, calculate_matches=False, username=None):
         report = SmdaReport.fromDict(report_json)
-        return self.addReport(report, calculate_hashes=calculate_hashes, calculate_matches=calculate_matches, username=username)
+        try:
+            return self.addReport(report, calculate_hashes=calculate_hashes, calculate_matches=calculate_matches, username=username)
+        finally:
+            # POST /samples builds one report per request in the long-lived server process (#324)
+            if report is not None:
+                report.release()
 
     def addReportFile(self, report_filepath, calculate_hashes=True, calculate_matches=False):
         with open(report_filepath) as fin:

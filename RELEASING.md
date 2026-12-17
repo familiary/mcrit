@@ -119,7 +119,7 @@ Done once, by a repository owner; the workflow cannot create these for itself.
 
 ## Release order across the ecosystem
 
-MCRIT depends on `smda` (`>=4.2.13`) and is depended on by `mcritweb` (`>=1.5.3`), by
+MCRIT depends on `smda` (`>=5.1.1`) and is depended on by `mcritweb` (`>=1.5.3`), by
 `mcrit-plugin` (which vendors a minimal client rather than importing the package), and by
 `docker-mcrit`, which pins an exact MCRIT and MCRITweb version in its `.env`. When a change here
 needs a newer smda, release smda first and raise the floor in `pyproject.toml`; when a change
