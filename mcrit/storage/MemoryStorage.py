@@ -11,7 +11,6 @@ from collections import defaultdict
 from copy import copy, deepcopy
 from typing import TYPE_CHECKING, Any, Callable, Dict, Iterable, Iterator, List, Optional, Set, Tuple, Union
 
-from packaging import version as packaging_version
 from picblocks.blockhasher import BlockHasher
 from smda.SmdaConfig import SmdaConfig
 
@@ -597,11 +596,13 @@ class MemoryStorage(StorageInterface):
                     self._minhash_pending[sample_id] = (smda_version, MINHASH_SHINGLER_REVISION)
 
     def getSamplesWithPendingMinHashes(self, threshold_version: str) -> List[int]:
-        threshold = packaging_version.parse(threshold_version)
+        threshold, by_architecture = self._parseThresholds(threshold_version)
         return sorted(
             sample_id
             for sample_id, (smda_version, shingler_revision) in self._minhash_pending.items()
-            if sample_id in self._samples and not self._isStaleMinHashVersion(smda_version, threshold) and shingler_revision == MINHASH_SHINGLER_REVISION
+            if sample_id in self._samples
+            and not self._isStaleMinHashVersion(smda_version, by_architecture.get(self._samples[sample_id].architecture, threshold))
+            and shingler_revision == MINHASH_SHINGLER_REVISION
         )
 
     def getSamplesWithUnhashedFunctions(self, sample_ids: List[int]) -> Set[int]:
@@ -616,11 +617,11 @@ class MemoryStorage(StorageInterface):
         }
 
     def getSamplesWithStaleMinHashes(self, threshold_version: str) -> List[int]:
-        threshold = packaging_version.parse(threshold_version)
+        threshold, by_architecture = self._parseThresholds(threshold_version)
         return sorted(
             sample_id
             for sample_id, sample_entry in self._samples.items()
-            if self._isStaleMinHashVersion(self._minhash_versions.get(sample_id), threshold)
+            if self._isStaleMinHashVersion(self._minhash_versions.get(sample_id), by_architecture.get(sample_entry.architecture, threshold))
             or self._isStaleShinglerRevision(sample_entry.architecture, self._minhash_shingler_revisions.get(sample_id))
         )
 
