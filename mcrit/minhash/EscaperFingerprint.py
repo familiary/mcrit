@@ -25,10 +25,20 @@ directly from four-field lists (offset, bytes, mnemonic, operands), so no report
 disassembly is needed and the fingerprint is computable at import time.
 """
 
+import ast
+import functools
 import hashlib
+import importlib
+import importlib.abc
+import importlib.util
+import inspect
+import io
 import logging
-from typing import Dict, List, Sequence
+import textwrap
+import tokenize
+from typing import Dict, List, Sequence, Tuple
 
+from packaging import version
 from smda.common.SmdaFunction import SmdaFunction
 from smda.common.SmdaInstruction import SmdaInstruction
 
@@ -48,6 +58,8 @@ FINGERPRINT_UNAVAILABLE = "unavailable"
 # escaper fingerprints ARM as unavailable and leaves the others as they are.
 # Adding instructions to an architecture's probe changes that architecture's fingerprint, so only
 # do so at a deliberate version boundary; adding an architecture leaves the others' unchanged.
+# Samples record the fingerprint they were hashed under (#347), so any edit to an architecture's
+# probe marks every stamped sample of it stale, as escaper_changed, and repairMinHashes rehashes it.
 ESCAPER_PROBE_INSTRUCTIONS: Dict[str, List[List]] = {
     "intel": [
         # plain registers across widths
@@ -265,6 +277,53 @@ def getCompatibilityThresholdsByArchitecture(threshold_version: str) -> Dict[str
     return dict(ESCAPER_COMPATIBILITY_BY_ARCHITECTURE.get(threshold_version, {}))
 
 
+# smda's own record, per architecture, of the release since which it computes PIC hashes as it does
+# now; its report import recomputes those of an older report, and of any before 1.3.0. PIC hashes
+# come from escapeBinary, not from the escaping the probe sees, so these say when they are stale
+# rather than the escaper compatibility threshold (#347). smda declares none for ARM.
+PIC_HASH_ESCAPE_VERSIONS = {
+    "intel": "INTEL_PIC_HASH_ESCAPE_VERSION",
+    "aarch64": "AARCH64_PIC_HASH_ESCAPE_VERSION",
+    "cil": "CIL_PIC_HASH_ESCAPE_VERSION",
+    "dalvik": "DALVIK_PIC_HASH_ESCAPE_VERSION",
+}
+PIC_HASH_OLDEST_KEPT_VERSION = "1.3.0"
+# where escapeBinary changed after the version smda declares, which smda did not raise: AArch64 4.2.9
+# masks the branch offset of bc.<cond> as of b.<cond>, and Intel 4.4.2 strips the lock prefix f0 too
+PIC_HASH_ESCAPE_FLOORS = {"aarch64": "4.2.9", "intel": "4.4.2"}
+
+
+def getDeclaredPicHashEscapeVersions() -> Dict[str, str]:
+    """The architectures the running smda declares a PIC hash escape version for, each with the
+    oldest smda whose PIC hashes it keeps when it imports a report; an smda without one leaves its
+    architecture out, and keeps those of any report from 1.3.0 on."""
+    smda_function_module = importlib.import_module(SmdaFunction.__module__)
+    escape_versions = {}
+    for architecture, name in PIC_HASH_ESCAPE_VERSIONS.items():
+        try:
+            declared = version.parse(".".join(str(part) for part in getattr(smda_function_module, name)))
+        except Exception:
+            continue
+        escape_versions[architecture] = str(max(declared, version.parse(PIC_HASH_OLDEST_KEPT_VERSION)))
+    return escape_versions
+
+
+def getPicHashEscapeVersions() -> Dict[str, str]:
+    """As getDeclaredPicHashEscapeVersions, but no older than PIC_HASH_ESCAPE_FLOORS says: the oldest
+    smda whose PIC hashes MCRIT counts as current."""
+    return {
+        architecture: str(max(version.parse(declared), version.parse(PIC_HASH_ESCAPE_FLOORS.get(architecture, declared))))
+        for architecture, declared in getDeclaredPicHashEscapeVersions().items()
+    }
+
+
+def getPicHashThresholdsByArchitecture(threshold_version: str) -> Dict[str, str]:
+    """The architectures whose PIC hashes are held to another threshold than threshold_version: those
+    smda declares a PIC hash escape version for, by it, and of the others those whose escaping is
+    compatible further back, as their minhashes are."""
+    return {**getCompatibilityThresholdsByArchitecture(threshold_version), **getPicHashEscapeVersions()}
+
+
 def getEscapedProbe(architecture: str = "intel") -> List[str]:
     """Escape the probe instructions exactly as EscapedBlockShingler does, one line each."""
     instructions = ESCAPER_PROBE_INSTRUCTIONS.get(architecture)
@@ -305,6 +364,118 @@ def getEscaperFingerprints(architectures: Sequence[str] = PROBED_ARCHITECTURES) 
         else:
             fingerprints[architecture] = hasher.hexdigest()[:16]
     return fingerprints
+
+
+def getEscaperCodeHashes(architectures: Sequence[str] = PROBED_ARCHITECTURES) -> Dict[str, str]:
+    """Per-architecture hashes of the code that escapes, in the form getEscaperFingerprints has.
+
+    A probe only sees the classes someone put in it: smda 4.4.5 changed how AArch64 and Dalvik
+    escape in ways their probes never reached (#347). This hashes the code escaping runs instead:
+    the modules getEscaperCodeModules names and the two SmdaInstruction methods that call the
+    escaper, as their tokens without comments and blank lines, so that neither those nor the
+    Python version count. It moves with every refactoring of that code too, and those two methods
+    serve every architecture, so a change to them moves the hash of each. That is why it only
+    spares a sample the escaper compatibility threshold calls stale, rather than deciding on its
+    own, and spares it only while none of that code changed since the sample was hashed.
+    """
+    code_hashes = {}
+    for architecture in architectures:
+        try:
+            code_hashes[architecture] = _escaperCodeHash(architecture)
+        except Exception as exc:
+            LOGGER.warning("Could not compute escaper code hash for %s (smda too old or API changed): %s", architecture, exc)
+            code_hashes[architecture] = FINGERPRINT_UNAVAILABLE
+    return code_hashes
+
+
+def getEscaperCodeModules(architecture: str) -> List[str]:
+    """The smda modules whose code the escaper of architecture runs: its own module and every smda
+    module that one imports, or imports names from, transitively, wherever the import is, inside a
+    function too. For every release from 4.2.12 to 6.0.0 these are one to four modules of the
+    escaper's own package and of smda.common."""
+    escaper = SmdaFunction.getInstructionEscaper(architecture)
+    if escaper is None:
+        raise ValueError("smda has no instruction escaper for architecture: %s" % architecture)
+    covered = set()
+    pending = [escaper.__module__]
+    while pending:
+        name = pending.pop()
+        if name not in covered:
+            covered.add(name)
+            pending.extend(_importedSmdaModules(name))
+    return sorted(covered)
+
+
+def _moduleSource(name: str) -> str:
+    spec = importlib.util.find_spec(name)
+    loader = spec.loader if spec is not None else None
+    source = loader.get_source(name) if isinstance(loader, importlib.abc.InspectLoader) else None
+    if source is None:
+        raise ValueError("no source for module: %s" % name)
+    return source
+
+
+def _isModule(name: str) -> bool:
+    try:
+        return importlib.util.find_spec(name) is not None
+    except (ImportError, ValueError):
+        return False
+
+
+def _importedSmdaModules(name: str) -> List[str]:
+    """The smda modules the module name imports, or imports names from."""
+    spec = importlib.util.find_spec(name)
+    # what a relative import in it is relative to
+    package = name if spec is not None and spec.submodule_search_locations is not None else name.rpartition(".")[0]
+    imported = set()
+    for node in ast.walk(ast.parse(_moduleSource(name))):
+        if isinstance(node, ast.Import):
+            imported.update(alias.name for alias in node.names)
+        elif isinstance(node, ast.ImportFrom):
+            base = importlib.util.resolve_name("." * node.level + (node.module or ""), package) if node.level else node.module or ""
+            if base.split(".")[0] != "smda":
+                continue
+            for alias in node.names:
+                # a submodule, or a name the module defines
+                imported.add(base + "." + alias.name if _isModule(base + "." + alias.name) else base)
+    return sorted(module for module in imported if module.startswith("smda."))
+
+
+def _escaperCodeHash(architecture: str) -> str:
+    sources = [_moduleSource(name) for name in getEscaperCodeModules(architecture)]
+    sources += [inspect.getsource(SmdaInstruction.getMnemonicGroup), inspect.getsource(SmdaInstruction.getEscapedOperands)]
+    hasher = hashlib.sha256()
+    for source in sources:
+        hasher.update(_sourceTokens(source).encode("utf-8"))
+    return hasher.hexdigest()[:16]
+
+
+def _sourceTokens(source: str) -> str:
+    """The source as its tokens, each with its type, without comments and blank lines; the same for
+    the same source on every Python MCRIT supports, unlike its syntax tree."""
+    tokens = []
+    for token in tokenize.generate_tokens(io.StringIO(textwrap.dedent(source)).readline):
+        if token.type not in (tokenize.COMMENT, tokenize.NL):
+            tokens.append("%s\x00%s\x00" % (tokenize.tok_name[token.type], token.string))
+    return "".join(tokens) + "\x01"
+
+
+@functools.lru_cache(maxsize=1)
+def _runningEscaperStamps() -> Tuple[Tuple[str, str, str], ...]:
+    fingerprints, code_hashes = getEscaperFingerprints(), getEscaperCodeHashes()
+    return tuple((architecture, fingerprints[architecture], code_hashes[architecture]) for architecture in PROBED_ARCHITECTURES)
+
+
+def getRunningEscaperStamps() -> Dict[str, Dict[str, str]]:
+    """What samples of each probed architecture record about the escaper their minhashes were
+    hashed under (#347): its fingerprint as probe, its code hash as code. An architecture either
+    is unavailable for is left out. Computed once per process: the running smda escapes alike for
+    as long as it runs, and storage asks on every stale or pending query."""
+    return {
+        architecture: {"probe": fingerprint, "code": code_hash}
+        for architecture, fingerprint, code_hash in _runningEscaperStamps()
+        if FINGERPRINT_UNAVAILABLE not in (fingerprint, code_hash)
+    }
 
 
 def getEscaperFingerprint(architectures: Sequence[str] = ("intel",)) -> str:

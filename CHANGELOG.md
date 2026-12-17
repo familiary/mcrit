@@ -27,6 +27,22 @@ reasoning is still at hand, rather than reconstructing it from the commit log at
   `/status` shows as `minhash_compatibility_by_architecture`. A value MCRIT does not know holds
   every architecture to it, as before. A test checks that the running smda still escapes those
   architectures as their 4.4.5 fingerprints say.
+- **A sample's minhashes stay current across an smda release that escapes its architecture alike
+  (#347).** Samples now record as `minhash_escaper` the fingerprint of their architecture's escaper
+  probe and a hash of the code that escapes it. A sample is stale when the probe fingerprint
+  differs, and when `ESCAPER_DOWNWARD_COMPATIBILITY` calls it stale only if the code hash differs
+  too. That hash covers the escaper's module, the smda modules it imports transitively and two
+  `SmdaInstruction` methods every architecture shares, as tokens without comments, so the Python
+  version does not move it. It spares an architecture only while all that code is unchanged since
+  the sample was hashed: 5.0.2 changed the shared methods, which the #345 table covers. Samples the
+  running smda hashed are stamped as MongoDB storage connects, others when next hashed. Pichashes
+  are held to smda's PIC hash escape version of their architecture, or to the release that last
+  changed them where smda did not raise it (Intel 4.4.2, AArch64 4.2.9, CIL 4.3.8, Dalvik 4.4.2; ARM
+  keeps the threshold), so `recalculatePicHashes` no longer redoes samples hashed between that
+  release and 4.4.4. A report whose PIC hashes smda keeps as stated, though older than that, is
+  stored as stale rather than current. `/status` shows per architecture under
+  `staleness_by_architecture` the stamp, both thresholds and how many samples are stale for which
+  reason.
 
 ## [1.18.0] - 2026-12-16
 
