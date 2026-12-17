@@ -105,6 +105,17 @@ Notes on the individual knobs:
   the batch being served are never evicted.
 * **Fetch threads** overlap MongoDB read latency: 2.2x at 2 threads, 3.4x at 4, 6.8x at 8 on an
   isolated fetch. Where mongod is shared with other workloads, treat this as a politeness knob.
+* **Band threads** (`STORAGE_BAND_THREADS`) do the same for the band collections: candidate
+  generation looks up all bands of a query batch at once, and indexing writes their postings at
+  once, instead of one band after another. Measured warm on 20 synthetic bands of 200,000
+  documents, on a shared 4-core host: candidates for 1,000 query functions took 0.320 s serial and
+  0.218 s at 4 threads, writing the postings of 4,000 functions 4.5 s and 2.1 s, with the same
+  candidates, skip counts and band documents. It defaults to the same `min(4, cpu_count / 2)` as
+  fetch threads, logged at startup; `1` restores the serial loop, and more threads than bands (20
+  by default) buy nothing. Indexing holds the posting lists of that many bands in memory at once
+  instead of one. Size the connection pool for both knobs: a job fetches and looks up bands in
+  turn, never at once, so keep `concurrent jobs x max(STORAGE_CACHE_FETCH_THREADS,
+  STORAGE_BAND_THREADS)` within pymongo's `maxPoolSize` (100 unless `STORAGE_MONGODB_FLAGS` sets it).
 * **`BAND_MATCHES_REQUIRED` is not a tuning knob** — it changes results. Raising it from 2 to 3
   removed 62 % of the scoring work at a cost of 9.5 % of matches on the sample tested. Choose
   it for analysis quality, then tune around it.
