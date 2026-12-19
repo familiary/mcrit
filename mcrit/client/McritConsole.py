@@ -6,6 +6,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 
 from dotenv import load_dotenv
 from smda.common.SmdaReport import SmdaReport
@@ -208,6 +209,45 @@ def getSmdaReportFromFilepath(args, filepath):
     return smda_report
 
 
+class SubmitSummary:
+    """What a submit run did to each file, for the summary at its end, the exit code and --failed-list."""
+
+    KINDS = (
+        ("submitted", "Submitted"),
+        ("worker", "Handed to a worker and finished"),
+        ("present", "Already present"),
+        ("updated", "Updated"),
+        ("skipped", "Skipped"),
+    )
+
+    def __init__(self):
+        self.started = time.monotonic()
+        self.counts = {kind: 0 for kind, _ in self.KINDS}
+        self.failures = []
+
+    def record(self, kind, filepath=None, reason=None):
+        if kind == "failed":
+            self.failures.append((filepath, reason))
+        else:
+            self.counts[kind] += 1
+
+    def failedReasons(self):
+        reasons = {}
+        for _, reason in self.failures:
+            reasons[reason] = reasons.get(reason, 0) + 1
+        return reasons
+
+    def render(self):
+        lines = ["", f"Summary ({time.monotonic() - self.started:.1f}s):"]
+        for kind, label in self.KINDS:
+            if self.counts[kind] or kind == "submitted":
+                lines.append(f"  {label + ':':<34}{self.counts[kind]}")
+        lines.append(f"  {'Failed:':<34}{len(self.failures)}")
+        for reason, count in sorted(self.failedReasons().items(), key=lambda item: (-item[1], item[0])):
+            lines.append(f"    {count} x {reason}")
+        return lines
+
+
 def submitViaSubprocess(args, filepath):
     # sys.executable rather than "python", which may be another interpreter and not know -P; -P keeps the
     # working directory, often the folder of files being submitted, off the child's sys.path, where -m would
@@ -247,6 +287,11 @@ def submitViaSubprocess(args, filepath):
             print("STDERR logs from subprocess: ", stderr_result)
     except subprocess.TimeoutExpired:
         print(f"Processing {str(filepath)} with a spawned worker timed out during processing.")
+        return "worker timed out"
+    # a child fails the same way a run does: with a non-zero exit code
+    if console_handle.returncode:
+        return f"worker exited with code {console_handle.returncode}"
+    return None
 
 
 ### Main Processing
@@ -288,6 +333,7 @@ class McritConsole:
             "-s", "--smda", action="store_true", help="Do not disassemble, instead only submit files that are recognized as SMDA reports (only works with modes: file/dir)."
         )
         client_submit.add_argument("-w", "--worker", action="store_true", help="Spawn workers to process the submission (only in modes: dir/recursive/malpedia, default: False).")
+        client_submit.add_argument("--failed-list", type=str, help="Write the paths of files that failed to FAILED_LIST, one per line (only in modes: dir/recursive/malpedia).")
         client_submit.add_argument("-t", "--worker-timeout", type=int, default=300, help="Timeout for workers to conclude the submission (default: 300 seconds).")
         # client query
         client_query = subparser_client.add_parser("query", help="Query MCRIT with a sample incl. disassembly using SMDA if needed.")
@@ -341,6 +387,15 @@ class McritConsole:
             self._handle_submit(ARGS)
         else:
             print(self.parser_client.print_help())
+        # a submit with failed files must not look like one without to a script
+        if getattr(self, "_summary", None) is not None and self._summary.failures:
+            sys.exit(1)
+
+    def _record(self, kind, filepath=None, reason=None):
+        # the handlers are also called without _handle_submit, which sets the summary up
+        summary = getattr(self, "_summary", None)
+        if summary is not None:
+            summary.record(kind, filepath, reason)
 
     def _handle_status(self, args):
         result = self.client.getStatus(with_pichash=False)
@@ -490,6 +545,7 @@ class McritConsole:
         if args.worker and args.mode not in ["dir", "recursive", "malpedia"]:
             print("Mode <worker> only works with modes: dir/recursive/malpedia.")
             return
+        self._summary = SubmitSummary()
         # behavior according to the modes offered
         if args.mode == "file":
             self._handle_submit_file(args)
@@ -499,6 +555,15 @@ class McritConsole:
             self._handle_submit_recursive(args)
         if args.mode == "malpedia":
             self._handle_submit_malpedia(args)
+        # a worker in file mode is a child of such a run, which reads its exit code and prints the summary
+        if args.mode != "file":
+            for line in self._summary.render():
+                print(printable(line))
+        failed_list = getattr(args, "failed_list", None)
+        if failed_list:
+            with open(failed_list, "w", encoding="utf-8", errors="backslashreplace") as fout:
+                for filepath, _ in self._summary.failures:
+                    fout.write(f"{filepath}\n")
 
     def _update_sample_metadata(self, sample_entry, family, version, library):
         # a family or version of None keeps MCRIT's
@@ -516,20 +581,44 @@ class McritConsole:
         if update_required:
             print(f"UPDATING: Sample ID {sample_entry.sample_id} with SHA256: {sample_entry.sha256} - updating family/version/library.")
             self.client.modifySample(sample_id, family_name=modified_family, version=modified_version, is_library=modified_is_library)
+        self._record("updated" if update_required else "present")
+
+    def _disassemble(self, args, filepath):
+        # getSmdaReportFromFilepath answers None for a file it skipped and for one it failed on, and prints which
+        not_executable = not getattr(args, "smda", False) and getattr(args, "executables_only", False) and not is_pe_or_elf(filepath)
+        report = getSmdaReportFromFilepath(args, filepath)
+        if report is None:
+            if not_executable:
+                self._record("skipped")
+            else:
+                self._record("failed", filepath, "no report could be produced (see the log above)")
+        return report
 
     def _addReport(self, smda_report, filepath):
         # a report without functions would only add an empty sample, which dir mode already skipped
         if not smda_report.xcfg:
             print(f"SKIPPING: {filepath} - SMDA found no functions.")
+            self._record("skipped")
             return
         print(smda_report)
-        self.client.addReport(smda_report)
+        try:
+            result = self.client.addReport(smda_report)
+        except Exception as exc:
+            if getattr(self, "_summary", None) is None:
+                raise
+            print(f"ERROR: submitting {filepath} failed: {exc}")
+            self._record("failed", filepath, f"{type(exc).__name__}: {exc}"[:120])
+            return
+        if result is None:
+            self._record("failed", filepath, "the server rejected the report")
+        else:
+            self._record("submitted")
 
     def _handle_submit_file(self, args):
         smda_report = None
         if args.smda:
             # MCRIT knows the sample by the sha256 its report names, as in dir mode, not by the report's own
-            smda_report = getSmdaReportFromFilepath(args, args.filepath)
+            smda_report = self._disassemble(args, args.filepath)
             if not smda_report:
                 return
             sample_sha256 = smda_report.sha256
@@ -545,9 +634,10 @@ class McritConsole:
                 self._update_sample_metadata(sample_entry, args.family, args.version, args.library)
             else:
                 print(f"SKIPPING: {args.filepath} - already in MCRIT.")
+                self._record("present")
             return
         if smda_report is None:
-            smda_report = getSmdaReportFromFilepath(args, args.filepath)
+            smda_report = self._disassemble(args, args.filepath)
         if smda_report:
             self._addReport(smda_report, args.filepath)
 
@@ -559,17 +649,21 @@ class McritConsole:
         for filename in os.listdir(args.filepath):
             filepath = os.sep.join([args.filepath, filename])
             if os.path.isfile(filepath):
+                if args.worker and not args.smda and self._skipKnownDirSample(args, filepath, mcrit_samples_by_sha256):
+                    continue
                 if args.worker:
-                    submitViaSubprocess(args, filepath)
+                    self._recordWorker(filepath, submitViaSubprocess(args, filepath))
                 else:
                     sample_sha256 = sha256(readFileContent(filepath))
                     if args.smda:
                         if not is_smda_report(filepath):
                             print(f"Skipping a file not recognized as SMDA report: {filepath}")
+                            self._record("skipped")
                             continue
                         primary_meta = get_primary_smda_meta_data(filepath)
                         if not primary_meta:
                             print(f"Skipping a file that where SMDA meta data extraction failed: {filepath}")
+                            self._record("failed", filepath, "SMDA meta data extraction failed")
                             continue
                         if primary_meta["sha256"] in mcrit_samples_by_sha256:
                             if args.force_update:
@@ -590,6 +684,7 @@ class McritConsole:
                                         f"SKIPPING: {os.path.basename(filepath)} - with SHA256: {primary_meta['sha256']} - already in MCRIT as ({primary_meta['family']}|{primary_meta['version']})."
                                     )
                                 )
+                                self._record("present")
                                 continue
                             else:
                                 print(
@@ -597,17 +692,33 @@ class McritConsole:
                                         f"WARNING/SKIPPING: SHA256: {primary_meta['sha256']} - already in MCRIT but different family/version (FILE: ({primary_meta['family']}|{primary_meta['version']}) - MCRIT: ({mcrit_samples_by_sha256[primary_meta['sha256']].family}|{mcrit_samples_by_sha256[primary_meta['sha256']].version})."
                                     )
                                 )
+                                self._record("present")
                                 continue
-                    elif sample_sha256 in mcrit_samples_by_sha256:
-                        sample_entry = mcrit_samples_by_sha256[sample_sha256]
-                        if args.force_update:
-                            self._update_sample_metadata(sample_entry, args.family, args.version, args.library)
-                        else:
-                            print(f"SKIPPING: {filepath} - already in MCRIT.")
+                    elif self._skipKnownDirSample(args, filepath, mcrit_samples_by_sha256, sample_sha256):
                         continue
-                    smda_report = getSmdaReportFromFilepath(args, filepath)
+                    smda_report = self._disassemble(args, filepath)
                     if smda_report:
                         self._addReport(smda_report, filepath)
+
+    def _recordWorker(self, filepath, failure):
+        if failure:
+            self._record("failed", filepath, failure)
+        else:
+            self._record("worker")
+
+    def _skipKnownDirSample(self, args, filepath, mcrit_samples_by_sha256, sample_sha256=None):
+        """Leave a file MCRIT knows by its sha256 alone, or update it; True if it knew it."""
+        if sample_sha256 is None:
+            sample_sha256 = sha256(readFileContent(filepath))
+        sample_entry = mcrit_samples_by_sha256.get(sample_sha256)
+        if sample_entry is None:
+            return False
+        if args.force_update:
+            self._update_sample_metadata(sample_entry, args.family, args.version, args.library)
+        else:
+            print(f"SKIPPING: {filepath} - already in MCRIT.")
+            self._record("present")
+        return True
 
     def _handle_submit_recursive(self, args):
         mcrit_samples = self.client.getSamples() or {}
@@ -631,14 +742,15 @@ class McritConsole:
                             self._update_sample_metadata(sample_entry, family_name or None, version or None, args.library)
                         else:
                             print(f"SKIPPING: {filepath} - already in MCRIT.")
+                            self._record("present")
                         continue
                     print("Processing file: ", filepath, " as ", family_name, "|", version)
                     if args.worker:
                         args.family = family_name
                         args.version = version
-                        submitViaSubprocess(args, filepath)
+                        self._recordWorker(filepath, submitViaSubprocess(args, filepath))
                     else:
-                        smda_report = getSmdaReportFromFilepath(args, filepath)
+                        smda_report = self._disassemble(args, filepath)
                         if smda_report:
                             smda_report.family = family_name
                             smda_report.version = version
@@ -678,14 +790,15 @@ class McritConsole:
                     print(printable(f"WARNING: Sample {mcrit_samples_by_filename[filename].sample_id} with filename {filename} has different family/version information: "))
                     print(f"* Malpedia: {malpedia_family}|{malpedia_version}")
                     print(printable(f"* MCRIT: {mcrit_family}|{mcrit_version}"))
+                self._record("present")
             # directly add all files in Malpedia but missing in MCRIT
             else:
                 if args.worker:
                     args.family = malpedia_family
                     args.version = malpedia_version
-                    submitViaSubprocess(args, malpedia_filepath)
+                    self._recordWorker(malpedia_filepath, submitViaSubprocess(args, malpedia_filepath))
                 else:
-                    smda_report = getSmdaReportFromFilepath(args, malpedia_filepath)
+                    smda_report = self._disassemble(args, malpedia_filepath)
                     if smda_report:
                         smda_report.family = malpedia_family
                         smda_report.version = malpedia_version

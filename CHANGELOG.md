@@ -15,6 +15,20 @@ reasoning is still at hand, rather than reconstructing it from the commit log at
 
 ## [Unreleased]
 
+### Added
+
+- **`mcrit client submit` summarises a folder run, exits non-zero on failures and can list them
+  (#341).** `--mode dir|recursive|malpedia` now ends with the counts of files submitted, already
+  present, updated, skipped (not an executable, or no functions) and failed, the failures grouped by
+  reason, and the elapsed time. The exit code is 1 when any file failed (an SMDA error, a server
+  rejection or error, a worker that timed out or exited non-zero), and `--failed-list <file>` writes
+  their paths, one per line. A file submitted by `--worker` is counted as handed to a worker: the
+  summary cannot tell whether the child submitted or skipped it, only whether it failed. A server
+  error on one file now fails that file and the run goes on, where it ended the whole run. With
+  `--worker`, dir mode also checks a file's sha256 against MCRIT before spawning its subprocess, as
+  recursive mode does, so rerunning a folder no longer disassembles every known file again. The
+  known samples are still fetched with one `getSamples()` call, which is slow at tens of thousands.
+
 ### Fixed
 
 - **Minhashes and pichashes are stale by their own architecture's escaping (#345).** smda declares

@@ -35,6 +35,9 @@ options:
                         with modes: file/dir).
   -w, --worker          Spawn workers to process the submission (only in modes: dir/recursive/malpedia, default:
                         False).
+  --failed-list FAILED_LIST
+                        Write the paths of files that failed to FAILED_LIST, one per line (only in modes:
+                        dir/recursive/malpedia).
   -t WORKER_TIMEOUT, --worker-timeout WORKER_TIMEOUT
                         Timeout for workers to conclude the submission (default: 300 seconds).
 ```
