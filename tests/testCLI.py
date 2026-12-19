@@ -514,5 +514,96 @@ class TestSubmitConsistency(unittest.TestCase):
         self.assertEqual(["--version", ""], command[command.index("--version") :][:2])
 
 
+class TestSubmitSummary(unittest.TestCase):
+    def _run(self, argv, samples=(), reports=None, add_report=None):
+        console = consoleWithSamples(*samples)
+        if add_report is not None:
+            console.client.addReport.side_effect = add_report
+        args = McritConsole().parser.parse_args(["client", "submit"] + argv)
+        output = io.StringIO()
+        reports = reports or {}
+        with redirect_stdout(output), patch("mcrit.client.McritConsole.getSmdaReportFromFilepath", side_effect=lambda args, filepath: reports.get(os.path.basename(filepath))):
+            console._handle_submit(args)
+        return console, output.getvalue()
+
+    def testDirModeSummarisesEveryOutcomeAndListsTheFailures(self):
+        good = MagicMock(xcfg={0x401000: MagicMock()})
+        empty = MagicMock(xcfg={})
+        with tempfile.TemporaryDirectory() as root:
+            for name in ("known.bin", "new.bin", "empty.bin", "broken.bin", "rejected.bin", "boom.bin"):
+                writeFile(os.path.join(root, name), name.encode())
+            failed_list = os.path.join(root, "..", "failed.txt")
+            reports = {"new.bin": good, "empty.bin": empty, "rejected.bin": MagicMock(xcfg={1: 1}, name="rejected"), "boom.bin": MagicMock(xcfg={1: 1}, name="boom")}
+
+            def addReport(report):
+                if report is reports["boom.bin"]:
+                    raise ConnectionError("server went away")
+                return None if report is reports["rejected.bin"] else (MagicMock(), None)
+
+            console, output = self._run(["--mode", "dir", "--failed-list", failed_list, root], (sampleEntry(7, b"known.bin", "f", "1"),), reports, addReport)
+            with open(failed_list) as fin:
+                listed = fin.read().splitlines()
+            os.remove(failed_list)
+        self.assertEqual({"submitted": 1, "worker": 0, "present": 1, "updated": 0, "skipped": 1}, console._summary.counts)
+        self.assertCountEqual([os.path.join(root, name) for name in ("broken.bin", "rejected.bin", "boom.bin")], listed)
+        self.assertRegex(output, r"Submitted:\s+1\n")
+        self.assertRegex(output, r"Failed:\s+3\n")
+        self.assertIn("1 x the server rejected the report", output)
+        self.assertIn("1 x ConnectionError: server went away", output)
+        self.assertIn("1 x no report could be produced", output)
+
+    def testNonExecutablesAreSkippedNotFailed(self):
+        with tempfile.TemporaryDirectory() as root:
+            writeFile(os.path.join(root, "notes.txt"), b"text")
+            console, output = self._run(["--mode", "dir", "-x", root])
+        self.assertEqual(1, console._summary.counts["skipped"])
+        self.assertEqual([], console._summary.failures)
+
+    def testRunExitsNonZeroOnlyWhenAFileFailed(self):
+        for content, code in ((b"known", None), (b"unknown", 1)):
+            with tempfile.TemporaryDirectory() as root:
+                writeFile(os.path.join(root, "a.bin"), content)
+                with (
+                    patch("sys.argv", ["mcrit", "client", "submit", "--mode", "dir", root]),
+                    patch("mcrit.client.McritConsole.McritClient") as client_class,
+                    patch("mcrit.client.McritConsole.getSmdaReportFromFilepath", return_value=None),
+                    redirect_stdout(io.StringIO()),
+                ):
+                    client_class.return_value.getSamples.return_value = {7: sampleEntry(7, b"known", "f", "1")}
+                    client_class.return_value.getSampleBySha256.return_value = None
+                    if code is None:
+                        McritConsole().run()
+                    else:
+                        with self.assertRaises(SystemExit) as raised:
+                            McritConsole().run()
+                        self.assertEqual(code, raised.exception.code)
+
+    def testWorkerModeDoesNotSpawnForAKnownSample(self):
+        with tempfile.TemporaryDirectory() as root:
+            writeFile(os.path.join(root, "known.bin"), b"known")
+            writeFile(os.path.join(root, "new.bin"), b"new")
+            with patch("mcrit.client.McritConsole.submitViaSubprocess", return_value=None) as spawn:
+                console, output = self._run(["--mode", "dir", "--worker", root], (sampleEntry(7, b"known", "f", "1"),))
+        self.assertEqual([os.path.join(root, "new.bin")], [c.args[1] for c in spawn.call_args_list])
+        self.assertEqual(1, console._summary.counts["present"])
+        self.assertEqual(1, console._summary.counts["worker"])
+
+    def testAWorkerThatFailedOrTimedOutIsAFailure(self):
+        with tempfile.TemporaryDirectory() as root:
+            writeFile(os.path.join(root, "a.bin"), b"a")
+            with patch("mcrit.client.McritConsole.submitViaSubprocess", return_value="worker timed out"):
+                console, output = self._run(["--mode", "recursive", "--worker", root])
+        self.assertEqual([(os.path.join(root, "a.bin"), "worker timed out")], console._summary.failures)
+        self.assertIn("1 x worker timed out", output)
+
+    def testSubprocessReportsAChildsExitCode(self):
+        _, args = TestCLI()._submitArgs(["/some/dir", "--mode", "dir"])
+        for returncode, expected in ((0, None), (1, "worker exited with code 1")):
+            with patch("mcrit.client.McritConsole.subprocess.Popen") as popen, redirect_stdout(io.StringIO()):
+                popen.return_value.communicate.return_value = (b"", b"")
+                popen.return_value.returncode = returncode
+                self.assertEqual(expected, submitViaSubprocess(args, "/some/sample"))
+
+
 if __name__ == "__main__":
     unittest.main()
