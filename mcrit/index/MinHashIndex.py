@@ -1184,6 +1184,34 @@ class MinHashIndex(QueueRemoteCaller(Worker)):
             status["status"]["num_samples_pichash_unrehashable"] = num_unrehashable_samples
         return status
 
+    def getHealth(self, with_orphans=False):
+        """What GET /status/health answers (#340): versions, workers, indexes, sizes, waiting and
+        failing jobs and, with ``with_orphans``, the orphan counts (else None). None also stands for
+        what the storage or queue in use does not have, as workers with the local queue.
+
+        Only reads. It goes to the storage directly, as getStorage() may schedule a cleanup, and
+        the storage and queue read through connections that skip their first-use setup.
+        """
+        storage_health = self._storage.getHealth(with_orphans=with_orphans)
+        queue_health = self.queue.getHealth(with_orphans=with_orphans)
+        orphans = None
+        if with_orphans:
+            orphans = {"queue_files": queue_health["orphaned_files"], "sample_binaries": storage_health["orphaned_sample_binaries"]}
+        return {
+            "versions": {
+                "mcrit": self.config.VERSION,
+                "smda": SMDA_VERSION,
+                "storage_type": self._storage_config.STORAGE_METHOD,
+                "queue_type": self._queue_config.QUEUE_METHOD,
+                "mongodb": storage_health["mongodb_version"],
+            },
+            "workers": queue_health["workers"],
+            "indexes": storage_health["indexes"],
+            "sizes": {"storage": storage_health["sizes"], "queue": queue_health["sizes"]},
+            "queue": queue_health["jobs"],
+            "orphans": orphans,
+        }
+
     def getVersion(self):
         return {"version": self.config.VERSION}
 

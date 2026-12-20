@@ -209,6 +209,8 @@ def get_app():
     _app.req_options.strip_url_path_trailing_slash = True
     _app.add_route("/", status_resource)
     _app.add_route("/status", status_resource, suffix="status")
+    # read-only, so it is no job-scheduling GET; the middlewares treat it as they treat /status
+    _app.add_route("/status/health", status_resource, suffix="health")
     _app.add_route("/version", status_resource, suffix="version")
     _app.add_route("/config", status_resource, suffix="config")
     _app.add_route("/export", status_resource, suffix="export")

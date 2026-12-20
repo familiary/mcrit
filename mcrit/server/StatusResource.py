@@ -26,6 +26,12 @@ class StatusResource:
         db_log_msg(self.index, req, "StatusResource.on_get_status - success.")
 
     @timing
+    def on_get_health(self, req, resp):
+        """Health of the deployment, for ``mcrit client doctor`` (#340): the mcrit, smda and MongoDB versions, the registered workers with their last heartbeat (UTC), its age and whether the queue counts them live, the expected indexes missing per collection, data and storage sizes of the main collections and the queue's GridFS, the age of the oldest queued job, and per method the failed jobs, those whose last attempt started in the last 24 hours and the newest such start. ``null`` where the storage or queue in use has no such thing (memory storage, local queue). ``with_orphans=1`` adds the orphaned queue files and sample binaries the orphan sweeps' dry runs count; that reads every GridFS file document and groups every chunk, so it is opt-in. Only reads: it schedules no job, writes no heartbeat, index or cleanup, and unlike the other routes writes no event log entry, so a container health check can poll it."""
+        with_orphans = req.params.get("with_orphans", "").lower() in ("1", "true")
+        resp.data = jsonify({"status": "successful", "data": self.index.getHealth(with_orphans=with_orphans)})
+
+    @timing
     def on_get_version(self, req, resp):
         """The version of the running mcrit server."""
         resp.data = jsonify({"status": "successful", "data": self.index.getVersion()})

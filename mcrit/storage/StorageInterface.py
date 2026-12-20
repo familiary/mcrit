@@ -958,6 +958,20 @@ class StorageInterface:
         """
         raise NotImplementedError
 
+    def getHealth(self, with_orphans: bool = False) -> Dict[str, Any]:
+        """What /status/health reports of the storage (#340); it only reads.
+
+        Answers {"mongodb_version", "indexes", "sizes", "orphaned_sample_binaries"}. The default is
+        a storage without a database server: no version, indexes or sizes to report (None, not
+        applicable), and with ``with_orphans`` the dry run of deleteOrphanedSampleBinaries (else None).
+        """
+        return {
+            "mongodb_version": None,
+            "indexes": None,
+            "sizes": None,
+            "orphaned_sample_binaries": self.deleteOrphanedSampleBinaries(dry_run=True) if with_orphans else None,
+        }
+
     def hasInlineXcfgRemaining(self) -> Optional[bool]:
         """Whether function documents still carry inline disassembly (pre-#137 shape).
 
