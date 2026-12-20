@@ -20,7 +20,7 @@ import threading
 import time
 import traceback
 from datetime import UTC, datetime, timedelta
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 import gridfs
 import pymongo
@@ -78,6 +78,40 @@ def _heartbeatFields(consumer_id: str) -> Dict[str, datetime]:
     return {f"heartbeats.{consumer_id}": datetime.now(), f"heartbeats_utc.{consumer_id}": _utcNow()}
 
 
+def _isoformat(value) -> Optional[str]:
+    return value.isoformat(timespec="seconds") if isinstance(value, datetime) else None
+
+
+def _jobAge(document, local_now: datetime) -> Dict[str, Any]:
+    created_at = document.get("created_at")
+    return {
+        "job_id": str(document["_id"]),
+        "method": (document.get("payload") or {}).get("method"),
+        "created_at": _isoformat(created_at),
+        "age_seconds": round((local_now - created_at).total_seconds(), 1) if isinstance(created_at, datetime) else None,
+    }
+
+
+def collectionSizes(database, names: List[str]) -> Dict[str, Optional[Dict[str, Any]]]:
+    """Per collection, its document count and data, storage and index size in bytes (None for one that does not exist).
+
+    $collStats only reads; on a sharded collection it answers per shard, which are added up.
+    """
+    existing = set(database.list_collection_names())
+    sizes: Dict[str, Optional[Dict[str, Any]]] = {}
+    for name in names:
+        if name not in existing:
+            sizes[name] = None
+            continue
+        totals = {"count": 0, "data_size": 0, "storage_size": 0, "index_size": 0}
+        for shard in database[name].aggregate([{"$collStats": {"storageStats": {}}}]):
+            stats = shard.get("storageStats") or {}
+            for key, field in (("count", "count"), ("data_size", "size"), ("storage_size", "storageSize"), ("index_size", "totalIndexSize")):
+                totals[key] += int(stats.get(field) or 0)
+        sizes[name] = totals
+    return sizes
+
+
 class MongoQueue:
     """A queue class"""
 
@@ -88,6 +122,8 @@ class MongoQueue:
         """ """
         self.queue_config = queue_config
         self.collection = None
+        # see _readCollection()
+        self._read_collection = None
         self.queue_counters = None
         self.queue_counters_initialized = False
         self.consumer_id = consumer_id
@@ -119,20 +155,7 @@ class MongoQueue:
     def _getCollection(self):
         # because of gunicorn and forking workers, we want to delay creation of MongoClient until actual usage and avoid it within __init__()
         if self.collection is None:
-            userpw_url = (
-                f"{self.queue_config.QUEUE_MONGODB_USERNAME}:{self.queue_config.QUEUE_MONGODB_PASSWORD}@"
-                if self.queue_config.QUEUE_MONGODB_USERNAME
-                and len(self.queue_config.QUEUE_MONGODB_USERNAME) > 0
-                and self.queue_config.QUEUE_MONGODB_PASSWORD
-                and len(self.queue_config.QUEUE_MONGODB_PASSWORD) > 0
-                else ""
-            )
-            port_url = f":{self.queue_config.QUEUE_PORT}" if self.queue_config.QUEUE_PORT else ""
-            flags_url = f"?{self.queue_config.QUEUE_MONGODB_FLAGS}" if self.queue_config.QUEUE_MONGODB_FLAGS and len(self.queue_config.QUEUE_MONGODB_FLAGS) > 0 else ""
-
-            mongo_uri = f"mongodb://{userpw_url}{self.queue_config.QUEUE_SERVER}{port_url}/{self.queue_config.QUEUE_MONGODB_DBNAME}{flags_url}"
-
-            db = MongoClient(mongo_uri, connect=False)
+            db = MongoClient(self._mongoUri(), connect=False)
             self.collection = db[self.queue_config.QUEUE_MONGODB_DBNAME][self.queue_config.QUEUE_MONGODB_COLLECTION_NAME]
             self.fs = gridfs.GridFS(self.collection.database)
             self.fs_files = self.collection.database["fs.files"]
@@ -143,6 +166,34 @@ class MongoQueue:
             self.registerWorker()
             self._ensure_indices()
         return self.collection
+
+    def _mongoUri(self):
+        userpw_url = (
+            f"{self.queue_config.QUEUE_MONGODB_USERNAME}:{self.queue_config.QUEUE_MONGODB_PASSWORD}@"
+            if self.queue_config.QUEUE_MONGODB_USERNAME
+            and len(self.queue_config.QUEUE_MONGODB_USERNAME) > 0
+            and self.queue_config.QUEUE_MONGODB_PASSWORD
+            and len(self.queue_config.QUEUE_MONGODB_PASSWORD) > 0
+            else ""
+        )
+        port_url = f":{self.queue_config.QUEUE_PORT}" if self.queue_config.QUEUE_PORT else ""
+        flags_url = f"?{self.queue_config.QUEUE_MONGODB_FLAGS}" if self.queue_config.QUEUE_MONGODB_FLAGS and len(self.queue_config.QUEUE_MONGODB_FLAGS) > 0 else ""
+        return f"mongodb://{userpw_url}{self.queue_config.QUEUE_SERVER}{port_url}/{self.queue_config.QUEUE_MONGODB_DBNAME}{flags_url}"
+
+    def _readCollection(self):
+        """The jobs collection, for a reader that must not write (getHealth, a dry run of delete_orphaned_files).
+
+        _getCollection() refreshes the counters, registers this consumer, releases the jobs of dead
+        workers and creates the indexes on first use, so a server whose first request is a health
+        check would write. Once _getCollection() has run, this is its collection; before, it is one
+        of a client of its own, which only connects.
+        """
+        if self.collection is not None:
+            return self.collection
+        if self._read_collection is None:
+            client = MongoClient(self._mongoUri(), connect=False)
+            self._read_collection = client[self.queue_config.QUEUE_MONGODB_DBNAME][self.queue_config.QUEUE_MONGODB_COLLECTION_NAME]
+        return self._read_collection
 
     def _getFs(self):
         if self.fs is None:
@@ -333,15 +384,9 @@ class MongoQueue:
         registration = self._getQueueCounters().find_one({"name": "workers"}, {"workers": 1, "heartbeats": 1, "heartbeats_utc": 1, "_id": 0})
         if not registration:
             return set()
-        local_heartbeats = registration.get("heartbeats") or {}
-        utc_heartbeats = registration.get("heartbeats_utc") or {}
         live = set()
-        for worker_id in registration.get("workers") or []:
-            if worker_id in utc_heartbeats:
-                age = utc_now - utc_heartbeats[worker_id]
-            elif worker_id in local_heartbeats:
-                age = local_now - local_heartbeats[worker_id]
-            else:
+        for worker_id, age in self._heartbeat_ages(registration, utc_now, local_now):
+            if age is None:
                 # only if still absent: two pollers must not keep re-stamping each other's view
                 self._getQueueCounters().update_one(
                     {"name": "workers", f"heartbeats.{worker_id}": {"$exists": False}, f"heartbeats_utc.{worker_id}": {"$exists": False}},
@@ -349,9 +394,90 @@ class MongoQueue:
                 )
                 live.add(worker_id)
                 continue
-            if age < timedelta(seconds=self.timeout):
+            if self._heartbeat_is_fresh(age):
                 live.add(worker_id)
         return live
+
+    @staticmethod
+    def _heartbeat_ages(registration, utc_now, local_now) -> List[Tuple[str, Optional[timedelta]]]:
+        """Each worker the workers document registers, with the age of its heartbeat (None without one).
+
+        Only computes: it reads and writes nothing, so that _live_worker_ids() and getHealth() judge
+        workers by the same ages. A UTC heartbeat is aged in UTC, the local-time one a worker of an
+        older release writes in local time.
+        """
+        local_heartbeats = registration.get("heartbeats") or {}
+        utc_heartbeats = registration.get("heartbeats_utc") or {}
+        ages: List[Tuple[str, Optional[timedelta]]] = []
+        for worker_id in registration.get("workers") or []:
+            if worker_id in utc_heartbeats:
+                ages.append((worker_id, utc_now - utc_heartbeats[worker_id]))
+            elif worker_id in local_heartbeats:
+                ages.append((worker_id, local_now - local_heartbeats[worker_id]))
+            else:
+                ages.append((worker_id, None))
+        return ages
+
+    def _heartbeat_is_fresh(self, age: timedelta) -> bool:
+        return age < timedelta(seconds=self.timeout)
+
+    # the failed jobs no worker holds, which a worker's error and a release of a dead worker's job
+    # leave all of them as; unlike _STATE_QUERIES["failed"], the (locked_by, finished_at, ...)
+    # index serves it, so a large queue of finished jobs is not scanned
+    _UNHELD_FAILED_QUERY = {"locked_by": None, "finished_at": None, "attempts_left": {"$lte": 0}, "terminated": False}
+
+    def getHealth(self, with_orphans=False, now=None):
+        """The workers, waiting and failing jobs and the queue's sizes, for /status/health (#340).
+
+        Reads only, through _readCollection(): it registers, heartbeats, reclaims and indexes
+        nothing. A worker is live by the rule _live_worker_ids() applies; one registered without a
+        heartbeat counts as live, as that method gives it one timeout, but is not stamped here.
+        The queue records no time a job failed, so a failure is dated by the start of its last
+        attempt. Job times are the server's local time, as the queue stamps them; heartbeats UTC.
+        With ``with_orphans``, the orphaned GridFS files as a dry run of delete_orphaned_files
+        counts them, which reads every file document and groups every chunk.
+        """
+        collection = self._readCollection()
+        utc_now = now or _utcNow()
+        local_now = utc_now + (datetime.now() - _utcNow())
+        registration = collection.database[collection.name + "_counters"].find_one({"name": "workers"}, {"workers": 1, "heartbeats": 1, "heartbeats_utc": 1, "_id": 0})
+        workers = []
+        for worker_id, age in self._heartbeat_ages(registration or {}, utc_now, local_now):
+            workers.append(
+                {
+                    "worker_id": worker_id,
+                    "last_heartbeat_utc": None if age is None else _isoformat(utc_now - age),
+                    "age_seconds": None if age is None else round(age.total_seconds(), 1),
+                    "live": age is None or self._heartbeat_is_fresh(age),
+                }
+            )
+        queued = self._STATE_QUERIES["queued"]
+        oldest = collection.find_one(queued, {"created_at": 1, "payload.method": 1}, sort=[("created_at", pymongo.ASCENDING)])
+        last_24h = local_now - timedelta(hours=24)
+        failures = {}
+        grouping = {
+            "_id": "$payload.method",
+            "num_failed": {"$sum": 1},
+            "num_last_24h": {"$sum": {"$cond": [{"$gte": ["$started_at", last_24h]}, 1, 0]}},
+            "newest": {"$max": "$started_at"},
+        }
+        for row in collection.aggregate([{"$match": self._UNHELD_FAILED_QUERY}, {"$group": grouping}]):
+            failures[str(row["_id"])] = {"num_failed": row["num_failed"], "num_failed_last_24h": row["num_last_24h"], "newest_failure_started_at": _isoformat(row["newest"])}
+        return {
+            "workers": {
+                "timeout_seconds": self.timeout,
+                "registered": workers,
+                "num_live": sum(1 for worker in workers if worker["live"]),
+                "num_dead": sum(1 for worker in workers if not worker["live"]),
+            },
+            "jobs": {
+                "num_queued": collection.count_documents(queued),
+                "oldest_queued": None if oldest is None else _jobAge(oldest, local_now),
+                "failures": failures,
+            },
+            "sizes": {"collections": collectionSizes(collection.database, [collection.name, "fs.files", "fs.chunks"])},
+            "orphaned_files": self.delete_orphaned_files(dry_run=True) if with_orphans else None,
+        }
 
     def _housekeeping(self):
         """Called off the poll loop: refresh our heartbeat, reclaim what dead workers hold."""
@@ -845,26 +971,28 @@ class MongoQueue:
         Files are read in batches, and only then are the jobs they name looked up: a job is
         created before it is linked to a file or given a result, so every job a file names when it
         is read is found, and a submission arriving during the sweep cannot lose its file to it.
-        Jobs are looked up in every queue of the database, as they all share its GridFS.
+        Jobs are looked up in every queue of the database, as they all share its GridFS. A dry run
+        reads through _readCollection(), so that it writes nothing even on a queue not used before.
         """
+        fs_files = self._readCollection().database["fs.files"] if dry_run else self._getFsFiles()
         # taken before anything is read: a chunk group older than this was complete before the sweep began
         chunk_cutoff = datetime.now(UTC) - self.ORPHANED_CHUNKS_MIN_AGE
         report = {"dry_run": dry_run, "results": 0, "file_params": 0, "chunk_files": 0}
         batch = []
         # batch_size: a getMore after each batch is handled, so no cursor sits idle while a large one is deleted
-        for document in self._getFsFiles().find({}, {"metadata": 1}).batch_size(1000):
+        for document in fs_files.find({}, {"metadata": 1}).batch_size(1000):
             batch.append(document)
             if len(batch) == 1000:
                 self._deleteOrphanedFileBatch(batch, dry_run, report)
                 batch = []
         self._deleteOrphanedFileBatch(batch, dry_run, report)
-        fs_chunks = self._getCollection().database["fs.chunks"]
+        fs_chunks = fs_files.database["fs.chunks"]
         # a streamed $group rather than distinct(), whose answer is one document and capped at 16 MB
         old_groups = (group["_id"] for group in fs_chunks.aggregate([{"$group": {"_id": "$files_id"}}], allowDiskUse=True, batchSize=1000))
         old_groups = (files_id for files_id in old_groups if isinstance(files_id, ObjectId) and files_id.generation_time < chunk_cutoff)
         for chunk_batch in self._batched(old_groups, 1000):
             # checked against fs.files right before deleting, not against what the scan above saw
-            with_document = {document["_id"] for document in self._getFsFiles().find({"_id": {"$in": chunk_batch}}, {"_id": 1})}
+            with_document = {document["_id"] for document in fs_files.find({"_id": {"$in": chunk_batch}}, {"_id": 1})}
             orphaned = [files_id for files_id in chunk_batch if files_id not in with_document]
             report["chunk_files"] += len(orphaned)
             if orphaned and not dry_run:
@@ -899,11 +1027,13 @@ class MongoQueue:
 
     def _existingJobIds(self, job_ids):
         """Which of the given job ids (as str) belong to a job in any queue of this database, looked up in batches."""
-        database = self._getCollection().database
+        # only reads, so a dry run can call it; a sweep that deletes has set up the collection already
+        collection = self._readCollection()
+        database = collection.database
         collection_names = set(database.list_collection_names())
         # every queue keeps a counters collection next to its jobs, which tells them from other collections
-        queues = [database[name] for name in collection_names if f"{name}_counters" in collection_names and name != self._getCollection().name]
-        queues.append(self._getCollection())
+        queues = [database[name] for name in collection_names if f"{name}_counters" in collection_names and name != collection.name]
+        queues.append(collection)
         object_ids = [ObjectId(job_id) for job_id in job_ids if ObjectId.is_valid(job_id)]
         existing = set()
         for id_batch in self._batched(iter(object_ids), 1000):

@@ -14,7 +14,7 @@ from importlib.metadata import PackageNotFoundError
 from importlib.metadata import version as package_version
 from itertools import batched, zip_longest
 from operator import itemgetter
-from typing import TYPE_CHECKING, Any, Callable, Dict, Iterable, Iterator, List, Optional, Set, Tuple, Union
+from typing import TYPE_CHECKING, Any, Callable, Dict, Iterable, Iterator, List, NamedTuple, Optional, Set, Tuple, Union
 
 import gridfs
 import numpy as np
@@ -41,6 +41,7 @@ from mcrit.index.SearchQueryTree import (
     SearchConditionNode,
     SearchFieldResolver,
 )
+from mcrit.libs.mongoqueue import collectionSizes
 from mcrit.libs.utility import decode_two_complement, encode_two_complement
 from mcrit.minhash.MinHash import MinHash
 from mcrit.minhash.MinHasher import MINHASH_SHINGLER_REVISION, SHINGLER_REVISION_SINCE
@@ -81,6 +82,16 @@ if TYPE_CHECKING:  # pragma: no cover
 # says which shape an instance holds, and every reader below honours both until it is set.
 PICHASH_HEX_DIGITS = 16
 PICHASH_MAX_VALUE = (1 << (4 * PICHASH_HEX_DIGITS)) - 1
+
+
+class ExpectedIndex(NamedTuple):
+    """An index MongoDbStorage creates: its collection, its keys and the options it is created with."""
+
+    collection: str
+    keys: Tuple[Tuple[str, int], ...]
+    options: Dict[str, Any] = {}
+    # built by code of its own in _ensureIndexAndUnknownFamily rather than by its loop over the list
+    built_apart: bool = False
 
 
 def encode_pichash_value(value: int, padded: bool) -> str:
@@ -281,6 +292,7 @@ class MongoDbStorage(StorageInterface):
     _MINHASH_UPDATE_BATCH = 10000
 
     _database: Optional["Database"]
+    _read_database: Optional["Database"]
 
     def __init__(self, config: "McritConfig") -> None:
         super().__init__(config)  # sets config
@@ -292,6 +304,8 @@ class MongoDbStorage(StorageInterface):
             raise ValueError(f"STORAGE_BAND_DF_CUTOFF ({df_cutoff}) must not exceed STORAGE_BAND_BUCKET_SIZE ({bucket_size}).")
         self.blockhasher = BlockHasher()
         self._database = None
+        # see _getReadDb()
+        self._read_database = None
         self._pichash_padded: Optional[bool] = None
         # guards the lazy initialisation in _getDb(); a threading.Lock is per-process, which is
         # what we want: forking servers (gunicorn) fork before the first request, so every child
@@ -331,6 +345,67 @@ class MongoDbStorage(StorageInterface):
         flags_url = f"?{flags}" if flags else ""
         return f"mongodb://{userpw_url}{server}{port_url}/{db_name}{flags_url}"
 
+    def _getReadDb(self):
+        """The database, for a reader that must not write (getHealth, a dry run of deleteOrphanedSampleBinaries).
+
+        _getDb() ensures the indexes, the settings and the unknown family on first use, so a server
+        whose first request is a health check would write. Once _getDb() has run, this is its
+        database; before, it is one of a client of its own, which only connects.
+        """
+        if self._database is not None:
+            return self._database
+        with self._database_lock:
+            if self._database is not None:
+                # _getDb() finished setting up while this waited for the lock
+                return self._database
+            if self._read_database is None:
+                config = self._storage_config
+                mongo_uri = self.buildMongoUri(
+                    config.STORAGE_SERVER,
+                    config.STORAGE_PORT,
+                    config.STORAGE_MONGODB_DBNAME,
+                    config.STORAGE_MONGODB_USERNAME,
+                    config.STORAGE_MONGODB_PASSWORD,
+                    config.STORAGE_MONGODB_FLAGS,
+                )
+                self._read_database = MongoClient(mongo_uri, connect=False)[config.STORAGE_MONGODB_DBNAME]
+        return self._read_database
+
+    def getHealth(self, with_orphans: bool = False) -> Dict[str, Any]:
+        """The MongoDB version, the indexes _expectedIndexes() lists that are missing, and the sizes (#340).
+
+        Reads only, through _getReadDb(): buildInfo, listIndexes, dbStats and $collStats. An index
+        counts as present when one with its keys exists, whatever its options, as the unique ones
+        fall back to plain indexes where the data holds duplicates. With ``with_orphans``, the
+        orphaned binaries as a dry run of deleteOrphanedSampleBinaries counts them.
+        """
+        db = self._getReadDb()
+        db_stats = db.command("dbStats")
+        return {
+            "mongodb_version": db.command("buildInfo").get("version"),
+            "indexes": self._getIndexHealth(db),
+            "sizes": {
+                "database": {key: int(db_stats.get(field) or 0) for key, field in (("data_size", "dataSize"), ("storage_size", "storageSize"), ("index_size", "indexSize"))},
+                "collections": collectionSizes(db, ["samples", "families", "functions", f"{self._BINARIES_BUCKET}.files", f"{self._BINARIES_BUCKET}.chunks"]),
+            },
+            "orphaned_sample_binaries": self.deleteOrphanedSampleBinaries(dry_run=True) if with_orphans else None,
+        }
+
+    def _getIndexHealth(self, db) -> Dict[str, Any]:
+        expected_by_collection: Dict[str, List[Tuple[Tuple[str, int], ...]]] = {}
+        for index in self._expectedIndexes():
+            expected_by_collection.setdefault(index.collection, []).append(index.keys)
+        collections = {}
+        missing = []
+        for collection, expected in expected_by_collection.items():
+            # a collection that does not exist lists no indexes
+            present = {name: tuple(information["key"]) for name, information in db[collection].index_information().items()}
+            names = ["_".join(f"{field}_{direction}" for field, direction in keys) for keys in expected]
+            absent = [name for name, keys in zip(names, expected) if keys not in present.values()]
+            collections[collection] = {"expected": names, "present": sorted(present), "missing": absent}
+            missing += [f"{collection}.{name}" for name in absent]
+        return {"collections": collections, "missing": missing}
+
     def _initDb(self, server, port, db_name, username="", password="", flags=""):
         mongo_uri = self.buildMongoUri(server, port, db_name, username, password, flags)
 
@@ -367,6 +442,84 @@ class MongoDbStorage(StorageInterface):
             LOGGER.warning("Could not determine whether inline _xcfg remains (probe did not finish within 5000 ms).")
             return None
 
+    def _expectedIndexes(self) -> List[ExpectedIndex]:
+        """Every index _ensureIndexAndUnknownFamily creates, which getHealth() checks for (#340)."""
+        indexes = [
+            ExpectedIndex("samples", (("sample_id", 1),)),
+            # unique where the stored samples allow it, see _ensureUniqueSampleSha256
+            ExpectedIndex("samples", (("sha256", 1),), {"unique": True}, built_apart=True),
+            ExpectedIndex("samples", (("family_id", 1),)),
+            # the stale-minhash count on /status is a distinct plus a count over this field (#142)
+            ExpectedIndex("samples", (("minhash_smda_version", 1),)),
+            # and the stale-picblockhash count over these two, which skips Intel samples in the index (#240)
+            ExpectedIndex("samples", (("architecture", 1), ("picblockhash_version", 1))),
+            # and over these two for its shingler revision clause (#238)
+            ExpectedIndex("samples", (("architecture", 1), ("minhash_shingler_revision", 1))),
+            # and the stale-pichash count over these two, the report's version standing in where no stamp exists (#249)
+            ExpectedIndex("samples", (("pichash_smda_version", 1), ("smda_version", 1))),
+            # and the distinct over the reports' versions it builds that count from
+            ExpectedIndex("samples", (("smda_version", 1),)),
+            # the samples /complete_minhashes finishes; sparse, as only samples still pending carry it
+            ExpectedIndex("samples", (("minhash_pending.smda_version", 1),), {"sparse": True}),
+            # and the count of samples the running smda found impossible to rehash; sparse, as few are, and
+            # so the planner cannot pick it for the $ne both stale queries carry, which would read it whole
+            ExpectedIndex("samples", (("pichash_unrehashable_smda_version", 1),), {"sparse": True}),
+            ExpectedIndex("families", (("family_id", 1),)),
+            # unique where the stored families allow it, see _ensureUniqueFamilyNames
+            ExpectedIndex("families", (("family_name", 1),), {"unique": True}, built_apart=True),
+            ExpectedIndex("functions", (("function_id", 1),)),
+            ExpectedIndex("functions", (("sample_id", 1),)),
+            ExpectedIndex("functions", (("family_id", 1),)),
+            ExpectedIndex("functions", (("function_name", 1),)),
+            ExpectedIndex("functions", (("_pichash", 1),)),
+            ExpectedIndex("functions", (("_picblockhashes.hash", 1),)),
+        ]
+        # Searches sorted by a field other than the id (fkie-cad/mcritweb#59): the search cursor sorts by that
+        # field and breaks ties by the id, in the same direction, so one compound index per
+        # sortable field serves both directions by being walked backwards. Without it the
+        # server sorts every filtered document in memory, which is where the reported 10x
+        # goes. The fields are the ones the search results can be sorted by in MCRITweb.
+        for field in ("family_name", "num_samples", "num_library_samples", "num_functions"):
+            indexes.append(ExpectedIndex("families", ((field, 1), ("family_id", 1))))
+        for field in ("family_id", "family", "filename", "version", "bitness", "sha256", "statistics.num_functions"):
+            indexes.append(ExpectedIndex("samples", ((field, 1), ("sample_id", 1))))
+        # The pichash sort (allowed once the instance stores pichashes zero-padded, #145) sorts on the stored "_pichash".
+        for field in ("family_id", "sample_id", "function_name", "offset", "num_instructions", "num_blocks", "_pichash"):
+            indexes.append(ExpectedIndex("functions", ((field, 1), ("function_id", 1))))
+        indexes += [
+            # the pichash counts and the function ranges, with the specs their rebuilds create. Adds
+            # upsert into both by these keys, the MINHASH_PICHASH_MAX_MATCHES cutoff reads the counts by
+            # them and deleteSample removes from both by them (#261). Only the rebuilds created them
+            # before, so a fresh or cleared database, which never needed one, scanned on every write.
+            ExpectedIndex(self._PICHASH_COUNT_COLLECTION, (("_pichash", 1), ("df", 1))),
+            ExpectedIndex(self._FUNCTION_RANGE_COLLECTION, (("sample_id", 1),)),
+            ExpectedIndex(self._FUNCTION_RANGE_COLLECTION, (("first_function_id", 1),)),
+            # stored without guarantee of existence
+            ExpectedIndex("query_samples", (("sample_id", 1),)),
+            ExpectedIndex("query_samples", (("sha256", 1),)),
+            ExpectedIndex("query_functions", (("function_id", 1),)),
+            ExpectedIndex("query_functions", (("sample_id", 1),)),
+        ]
+        # the SMDA report's extras, stored apart from the sample documents (#94)
+        for collection in ("smda_extras", "query_smda_extras"):
+            indexes.append(ExpectedIndex(collection, (("sample_id", 1), ("chunk", 1)), {"unique": True}))
+        indexes += [
+            # stored binaries are keyed by content: one file per sha256, naming every sample it belongs to (#95).
+            # Partial, so that a file retired for deletion (its sha256 cleared) does not hold the key.
+            ExpectedIndex(self._BINARIES_BUCKET + ".files", (("metadata.sha256", 1),), {"unique": True, "partialFilterExpression": {"metadata.sha256": {"$type": "string"}}}),
+            ExpectedIndex(self._BINARIES_BUCKET + ".files", (("metadata.sample_ids", 1),)),
+            ExpectedIndex("matches", (("match_id", 1),)),
+            ExpectedIndex("candidates", (("function_id", 1),)),
+            # built after the duplicates #105 left are removed, replacing one created without the constraint
+            ExpectedIndex("counters", (("name", 1),), {"unique": True}, built_apart=True),
+            ExpectedIndex("logs", (("username", 1),)),
+        ]
+        for band_id in range(self._storage_config.STORAGE_NUM_BANDS):
+            indexes.append(ExpectedIndex("band_%d" % band_id, (("band_hash", 1),)))
+            indexes.append(ExpectedIndex("band_%d" % band_id, (("band_hash", 1), ("df", 1))))
+            indexes.append(ExpectedIndex("band_%d" % band_id, (("band_hash", 1), ("bucket", 1))))
+        return indexes
+
     def _ensureIndexAndUnknownFamily(self) -> None:
         if "settings" not in self._getDb().list_collection_names():
             # a fresh instance stores pichashes zero-padded from the start (#145)
@@ -398,69 +551,15 @@ class MongoDbStorage(StorageInterface):
                 # again with the flag, and counted twice by the next import of those samples
                 self._getDb()[self._PICHASH_COUNT_COLLECTION].delete_many({})
                 self._setPicHashCountIndexComplete(True)
-        self._getDb()["samples"].create_index("sample_id")
+        for index in self._expectedIndexes():
+            if not index.built_apart:
+                self._getDb()[index.collection].create_index(list(index.keys), **index.options)
         self._ensureUniqueSampleSha256()
-        self._getDb()["samples"].create_index("family_id")
-        # the stale-minhash count on /status is a distinct plus a count over this field (#142)
-        self._getDb()["samples"].create_index("minhash_smda_version")
-        # and the stale-picblockhash count over these two, which skips Intel samples in the index (#240)
-        self._getDb()["samples"].create_index([("architecture", 1), ("picblockhash_version", 1)])
-        # and over these two for its shingler revision clause (#238)
-        self._getDb()["samples"].create_index([("architecture", 1), ("minhash_shingler_revision", 1)])
-        # and the stale-pichash count over these two, the report's version standing in where no stamp exists (#249)
-        self._getDb()["samples"].create_index([("pichash_smda_version", 1), ("smda_version", 1)])
-        # and the distinct over the reports' versions it builds that count from
-        self._getDb()["samples"].create_index("smda_version")
-        # the samples /complete_minhashes finishes; sparse, as only samples still pending carry it
-        self._getDb()["samples"].create_index("minhash_pending.smda_version", sparse=True)
-        # and the count of samples the running smda found impossible to rehash; sparse, as few are, and
-        # so the planner cannot pick it for the $ne both stale queries carry, which would read it whole
-        self._getDb()["samples"].create_index("pichash_unrehashable_smda_version", sparse=True)
-        self._getDb()["families"].create_index("family_id")
         self._ensureUniqueFamilyNames()
-        self._getDb()["functions"].create_index("function_id")
-        self._getDb()["functions"].create_index("sample_id")
-        self._getDb()["functions"].create_index("family_id")
-        self._getDb()["functions"].create_index("function_name")
-        self._getDb()["functions"].create_index("_pichash")
-        self._getDb()["functions"].create_index("_picblockhashes.hash")
-        # Searches sorted by a field other than the id (fkie-cad/mcritweb#59): the search cursor sorts by that
-        # field and breaks ties by the id, in the same direction, so one compound index per
-        # sortable field serves both directions by being walked backwards. Without it the
-        # server sorts every filtered document in memory, which is where the reported 10x
-        # goes. The fields are the ones the search results can be sorted by in MCRITweb.
-        for field in ("family_name", "num_samples", "num_library_samples", "num_functions"):
-            self._getDb()["families"].create_index([(field, 1), ("family_id", 1)])
-        for field in ("family_id", "family", "filename", "version", "bitness", "sha256", "statistics.num_functions"):
-            self._getDb()["samples"].create_index([(field, 1), ("sample_id", 1)])
-        # The pichash sort (allowed once the instance stores pichashes zero-padded, #145) sorts on the stored "_pichash".
-        for field in ("family_id", "sample_id", "function_name", "offset", "num_instructions", "num_blocks", "_pichash"):
-            self._getDb()["functions"].create_index([(field, 1), ("function_id", 1)])
-        # the pichash counts and the function ranges, with the specs their rebuilds create. Adds
-        # upsert into both by these keys, the MINHASH_PICHASH_MAX_MATCHES cutoff reads the counts by
-        # them and deleteSample removes from both by them (#261). Only the rebuilds created them
-        # before, so a fresh or cleared database, which never needed one, scanned on every write.
-        self._getDb()[self._PICHASH_COUNT_COLLECTION].create_index([("_pichash", 1), ("df", 1)])
-        self._getDb()[self._FUNCTION_RANGE_COLLECTION].create_index("sample_id")
-        self._getDb()[self._FUNCTION_RANGE_COLLECTION].create_index("first_function_id")
-        # stored without guarantee of existence
-        self._getDb()["query_samples"].create_index("sample_id")
-        self._getDb()["query_samples"].create_index("sha256")
-        self._getDb()["query_functions"].create_index("function_id")
-        self._getDb()["query_functions"].create_index("sample_id")
-        # the SMDA report's extras, stored apart from the sample documents (#94)
-        for collection in ("smda_extras", "query_smda_extras"):
-            self._getDb()[collection].create_index([("sample_id", 1), ("chunk", 1)], unique=True)
-        # stored binaries are keyed by content: one file per sha256, naming every sample it belongs to (#95).
-        # Partial, so that a file retired for deletion (its sha256 cleared) does not hold the key.
-        self._getDb()[self._BINARIES_BUCKET + ".files"].create_index("metadata.sha256", unique=True, partialFilterExpression={"metadata.sha256": {"$type": "string"}})
-        self._getDb()[self._BINARIES_BUCKET + ".files"].create_index("metadata.sample_ids")
         # ensure that their counters are at least 1, so that they never contain items with sample_id/function_id 0
         # the name-only filter with $max is idempotent: it matches an existing counter instead of upserting a duplicate (#105)
         self._getDb().counters.update_one({"name": "query_samples"}, {"$max": {"value": 1}}, upsert=True)
         self._getDb().counters.update_one({"name": "query_functions"}, {"$max": {"value": 1}}, upsert=True)
-        self._getDb()["matches"].create_index("match_id")
-        self._getDb()["candidates"].create_index("function_id")
         # duplicates must be removed before the unique index can be built on databases polluted by #105
         self._removeCounterDuplicates()
         # counters.name must be unique so that _useCounterBulk can never increment a stale duplicate and re-issue ids;
@@ -469,11 +568,6 @@ class MongoDbStorage(StorageInterface):
         if "name_1" in counter_indexes and not counter_indexes["name_1"].get("unique", False):
             self._getDb()["counters"].drop_index("name_1")
         self._getDb()["counters"].create_index("name", unique=True)
-        self._getDb()["logs"].create_index("username")
-        for band_id in range(self._storage_config.STORAGE_NUM_BANDS):
-            self._getDb()["band_%d" % band_id].create_index("band_hash")
-            self._getDb()["band_%d" % band_id].create_index([("band_hash", 1), ("df", 1)])
-            self._getDb()["band_%d" % band_id].create_index([("band_hash", 1), ("bucket", 1)])
         # Add Family "" (family_id 0) if it is not already in storage. Two processes can bootstrap
         # the same database concurrently (e.g. server and worker), so instead of check-then-addFamily
         # (which would hand out two different family_ids for "") this uses a single upsert keyed on
@@ -1621,8 +1715,8 @@ class MongoDbStorage(StorageInterface):
     def _getBinaries(self) -> "gridfs.GridFS":
         return gridfs.GridFS(self._getDb(), collection=self._BINARIES_BUCKET)
 
-    def _getBinaryFiles(self):
-        return self._getDb()[f"{self._BINARIES_BUCKET}.files"]
+    def _getBinaryFiles(self, db=None):
+        return (self._getDb() if db is None else db)[f"{self._BINARIES_BUCKET}.files"]
 
     def storeSampleBinary(self, sample_id: int, binary: bytes) -> bool:
         if not self.isSampleId(sample_id):
@@ -1717,16 +1811,19 @@ class MongoDbStorage(StorageInterface):
         # taken before anything is read: a chunk group older than this was complete before the sweep began
         chunk_cutoff = datetime.datetime.now(datetime.UTC) - self._ORPHANED_BINARY_CHUNKS_MIN_AGE
         report: Dict[str, Any] = {"dry_run": dry_run, "binaries": 0, "stale_sample_ids": 0, "chunk_files": 0}
+        # a dry run reads through _getReadDb(), so that it writes nothing even on a storage not used before
+        db = self._getReadDb() if dry_run else self._getDb()
+        binary_files = self._getBinaryFiles(db)
         # batch_size: a getMore after each batch is handled, so no cursor sits idle while large binaries are deleted
-        for batch in batched(self._getBinaryFiles().find({}, {"metadata.sample_ids": 1}).batch_size(1000), 1000):
+        for batch in batched(binary_files.find({}, {"metadata.sample_ids": 1}).batch_size(1000), 1000):
             self._deleteOrphanedBinaryBatch(batch, dry_run, report)
-        binary_chunks = self._getDb()[f"{self._BINARIES_BUCKET}.chunks"]
+        binary_chunks = db[f"{self._BINARIES_BUCKET}.chunks"]
         # a streamed $group rather than distinct(), whose answer is one document
         groups = (group["_id"] for group in binary_chunks.aggregate([{"$group": {"_id": "$files_id"}}], allowDiskUse=True, batchSize=1000))
         old_groups = (files_id for files_id in groups if isinstance(files_id, ObjectId) and files_id.generation_time < chunk_cutoff)
         for chunk_batch in batched(old_groups, 1000):
             # checked against the files right before deleting, not against what the scan above saw
-            with_document = {document["_id"] for document in self._getBinaryFiles().find({"_id": {"$in": list(chunk_batch)}}, {"_id": 1})}
+            with_document = {document["_id"] for document in binary_files.find({"_id": {"$in": list(chunk_batch)}}, {"_id": 1})}
             orphaned = [files_id for files_id in chunk_batch if files_id not in with_document]
             report["chunk_files"] += len(orphaned)
             if orphaned and not dry_run:
@@ -1760,7 +1857,8 @@ class MongoDbStorage(StorageInterface):
 
         Every number is looked up, whatever its type: $in matches 5 to a sample_id stored as 5.0,
         and 5 == 5.0 in the set answered, so either finds the other."""
-        db = self._getDb()
+        # only reads, so a dry run can call it; a sweep that deletes has set up the database already
+        db = self._getReadDb()
         ids = {sample_id for sample_id in sample_ids if self._canLookUpSampleId(sample_id)}
         existing: Set[Any] = set()
         for collection, selected in ((db.samples, [i for i in ids if i >= 0]), (db.query_samples, [i for i in ids if i < 0])):

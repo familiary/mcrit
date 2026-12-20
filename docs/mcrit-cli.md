@@ -143,6 +143,12 @@ Sample 2 (intel, 32 bit) - 3e6de9e2baacf930949647c399818e7a2caea2626df6a46840785
 
 `mcrit client doctor` checks a deployment's health and prints one `OK` / `WARN` / `FAIL` line per check, with the fix on WARN and FAIL; it only reads. `--json` prints the report as JSON, and the exit code is 1 on any FAIL (a WARN does not fail), so it can serve as a container health check. `--timeout SECONDS` bounds the read of each request, for health checks that must not hang; by default the read is unbounded, as `/status` on a large corpus can take minutes.
 
+On a server that has `GET /status/health`, the doctor adds deeper checks: client and server versions (WARN when they differ), the MongoDB version (INFO), worker liveness by the queue's own heartbeat timeout (FAIL when jobs are queued and no worker is live, WARN naming each registered worker that stopped heartbeating, with the age of its last heartbeat), indexes the storage creates that are missing (WARN; restarting `mcrit server` recreates them, as each server or worker process does when it first uses the database), data and storage sizes (INFO), and methods with 2 or more failed jobs in the last 24 hours (WARN per method). A server without the route gets one INFO line saying these need a newer server, and the other checks run as before.
+
+`--deep` also counts orphaned queue files and sample binaries, WARN with `POST /delete_orphaned_queue_files?dry_run=false` or `POST /delete_orphaned_sample_binaries?dry_run=false` as the fix. It asks `/status/health?with_orphans=1`, for which the server reads every GridFS file document and groups every chunk of both buckets, so it can take a while on a large deployment; leave it out of a frequent container health check. The counts are those of the sweeps' dry runs, computed in the request rather than as a job, and nothing is deleted.
+
+The client's version is read from the installed package's metadata. An editable install (`pip install -e`) reports the version it was installed at, which can lag behind its checkout and show as a mismatch.
+
 ## Queue
 
 This command can be used to get a view on all queued jobs and their processing status, e.g.:

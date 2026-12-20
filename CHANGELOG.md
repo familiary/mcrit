@@ -28,6 +28,18 @@ reasoning is still at hand, rather than reconstructing it from the commit log at
   stays unbounded, as `/status` on a large corpus can take minutes. Job ages are measured by this
   machine's clock against the queue's server-local timestamps, so a client in another time zone
   shifts the 24 hours.
+- **`GET /status/health` reports what `mcrit client doctor` could not see before (#340).** It
+  answers the mcrit, smda and MongoDB versions, each registered worker's last heartbeat and
+  whether the queue counts it live, the indexes the storage creates that are missing, data and
+  storage sizes, the oldest queued job's age, and per method the jobs failed in the last 24 hours.
+  It only reads: it reads through connections that skip the storage's and the queue's first-use
+  setup, and writes no event log entry, so it can be polled. The doctor uses it for checks of
+  worker liveness, missing indexes, repeated recent failures and a client of another version;
+  older servers get one INFO line. `--deep` (`?with_orphans=1`) adds the orphaned queue files and
+  sample binaries, which reads all of both GridFS buckets. The queue records no failure time, so a
+  failure is dated by the start of its last attempt. The dry runs of both orphan sweeps now write
+  nothing even in a process that had not used the database yet; before, that first use created
+  indexes and released the jobs of dead workers.
 
 ### Fixed
 

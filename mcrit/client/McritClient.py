@@ -1002,6 +1002,16 @@ class McritClient:
             return self._passthrough(response)
         return self._handle(response)
 
+    def getHealth(self, with_orphans: bool = False) -> Optional[Dict[str, Any]]:
+        """GET /status/health: versions, workers and their heartbeats, missing indexes, sizes, the oldest queued job and recent failures; ``with_orphans`` adds the orphan counts, which scan GridFS."""
+        query_string = ""
+        if with_orphans:
+            query_string = "?with_orphans=1"
+        response = self._session.get(f"{self.mcrit_server}/status/health{query_string}", headers=self.headers, timeout=self.timeout)
+        if self.raw:
+            return self._passthrough(response)
+        return self._handle(response)
+
     def getVersion(self) -> Optional[str]:
         """GET /version: the version of the MCRIT server."""
         response = self._session.get(f"{self.mcrit_server}/version", headers=self.headers, timeout=self.timeout)

@@ -267,6 +267,7 @@ class McritConsole:
         client_doctor.add_argument(
             "--timeout", type=float, default=None, help="Read timeout in seconds for each request, for health checks that must not hang (default: none, /status can take minutes)."
         )
+        client_doctor.add_argument("--deep", action="store_true", help="Also count orphaned queue files and sample binaries, which scans GridFS on the server.")
         # client submit
         client_submit = subparser_client.add_parser("submit", help="Various ways of file submission incl. disassembly using SMDA if needed.")
         client_submit.add_argument("filepath", type=str, help="Submit the folllowing <filepath>, indicating a (file/dir).")
@@ -334,7 +335,7 @@ class McritConsole:
         if ARGS.client_command == "status":
             self._handle_status(ARGS)
         elif ARGS.client_command == "doctor":
-            sys.exit(runDoctor(self.client, as_json=ARGS.json, timeout=ARGS.timeout))
+            sys.exit(runDoctor(self.client, as_json=ARGS.json, timeout=ARGS.timeout, deep=ARGS.deep))
         elif ARGS.client_command == "import":
             self._handle_import(ARGS)
         elif ARGS.client_command == "export":

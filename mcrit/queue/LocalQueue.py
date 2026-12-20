@@ -412,6 +412,42 @@ class LocalQueue:
         # we don't track stats for the volatile local mode
         return {}
 
+    def getHealth(self, with_orphans=False, now=None):
+        """As MongoQueue.getHealth, but ``now`` is local time, as the jobs are stamped; jobs run in
+        the calling process here, so there are no workers to register and no collections to size
+        (None, not applicable)."""
+        local_now = now or datetime.now()
+        jobs = [job for job in self._jobs.values() if job]
+        queued = sorted((job for job in jobs if self._identifyJobState(job) == "queued"), key=lambda job: job["created_at"] or local_now)
+        # the failed jobs nobody holds, as MongoQueue counts them, by method: when their last attempt started
+        failed_starts: Dict[str, list] = defaultdict(list)
+        for job in jobs:
+            if job["locked_by"] is None and self._identifyJobState(job) == "failed":
+                failed_starts[job["payload"]["method"]].append(job["started_at"])
+        failures = {}
+        for method, starts in failed_starts.items():
+            known = [started_at for started_at in starts if started_at is not None]
+            failures[method] = {
+                "num_failed": len(starts),
+                "num_failed_last_24h": sum(1 for started_at in known if started_at >= local_now - timedelta(hours=24)),
+                "newest_failure_started_at": max(known).isoformat(timespec="seconds") if known else None,
+            }
+        oldest = None
+        if queued:
+            created_at = queued[0]["created_at"]
+            oldest = {
+                "job_id": str(queued[0]["_id"]),
+                "method": queued[0]["payload"]["method"],
+                "created_at": created_at.isoformat(timespec="seconds") if created_at else None,
+                "age_seconds": round((local_now - created_at).total_seconds(), 1) if created_at else None,
+            }
+        return {
+            "workers": None,
+            "jobs": {"num_queued": len(queued), "oldest_queued": oldest, "failures": failures},
+            "sizes": None,
+            "orphaned_files": self.delete_orphaned_files(dry_run=True) if with_orphans else None,
+        }
+
     def set_worker(self, worker):
         self._worker = worker
 
