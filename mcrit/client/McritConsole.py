@@ -12,6 +12,7 @@ from smda.common.SmdaReport import SmdaReport
 from smda.Disassembler import Disassembler
 
 from mcrit.client.McritClient import McritClient
+from mcrit.client.McritDoctor import runDoctor
 from mcrit.storage.FamilyEntry import FamilyEntry
 from mcrit.storage.FunctionEntry import FunctionEntry
 from mcrit.storage.MatchingResult import MatchingResult
@@ -261,6 +262,11 @@ class McritConsole:
         self.parser_client.add_argument("--server", type=str, default=None, help="The MCRIT server to connect to (overrides dotnev/env).")
         self.parser_client.add_argument("--apitoken", type=str, default=None, help="API token to use for the connection (overrides dotnev/env).")
         subparser_client.add_parser("status")
+        client_doctor = subparser_client.add_parser("doctor", help="Check the health of a deployment, one OK/WARN/FAIL line per check; exits 1 on any FAIL.")
+        client_doctor.add_argument("--json", action="store_true", help="Print the report as JSON.")
+        client_doctor.add_argument(
+            "--timeout", type=float, default=None, help="Read timeout in seconds for each request, for health checks that must not hang (default: none, /status can take minutes)."
+        )
         # client submit
         client_submit = subparser_client.add_parser("submit", help="Various ways of file submission incl. disassembly using SMDA if needed.")
         client_submit.add_argument("filepath", type=str, help="Submit the folllowing <filepath>, indicating a (file/dir).")
@@ -327,6 +333,8 @@ class McritConsole:
         self.client = McritClient(server, apitoken)
         if ARGS.client_command == "status":
             self._handle_status(ARGS)
+        elif ARGS.client_command == "doctor":
+            sys.exit(runDoctor(self.client, as_json=ARGS.json, timeout=ARGS.timeout))
         elif ARGS.client_command == "import":
             self._handle_import(ARGS)
         elif ARGS.client_command == "export":
