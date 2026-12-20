@@ -1,4 +1,5 @@
 import argparse
+import datetime
 import hashlib
 import io
 import json
@@ -12,6 +13,7 @@ from smda.common.SmdaReport import SmdaReport
 from smda.Disassembler import Disassembler
 
 from mcrit.client.McritClient import McritClient
+from mcrit.queue.LocalQueue import LocalQueue
 from mcrit.storage.FamilyEntry import FamilyEntry
 from mcrit.storage.FunctionEntry import FunctionEntry
 from mcrit.storage.MatchingResult import MatchingResult
@@ -249,6 +251,111 @@ def submitViaSubprocess(args, filepath):
         print(f"Processing {str(filepath)} with a spawned worker timed out during processing.")
 
 
+### Helper functionality for queue maintenance
+
+QUEUE_DURATION = re.compile(r"(?P<amount>[0-9]+)(?P<unit>[dhm])")
+QUEUE_DURATION_UNITS = {"d": "days", "h": "hours", "m": "minutes"}
+
+
+def parse_queue_cutoff(value):
+    """argparse type of --finished-before and --created-before: a duration back from now (30d, 12h, 90m)
+    or a date (YYYY-MM-DD or YYYY-MM-DDTHH:MM:SS), as a naive local datetime to the second.
+
+    The queue stamps its jobs with the server's naive local time and DELETE /jobs compares to the
+    second, so a duration is only exact while client and server share a time zone.
+    """
+    try:
+        match = QUEUE_DURATION.fullmatch(value)
+        if match:
+            delta = datetime.timedelta(**{QUEUE_DURATION_UNITS[match["unit"]]: int(match["amount"])})
+            return (datetime.datetime.now() - delta).replace(microsecond=0)
+        for date_format in ("%Y-%m-%d", "%Y-%m-%dT%H:%M:%S"):
+            try:
+                return datetime.datetime.strptime(value, date_format)
+            except ValueError:
+                continue
+    except OverflowError:
+        pass
+    raise argparse.ArgumentTypeError(f"{value!r} is neither a duration such as 30d, 12h or 90m nor a date YYYY-MM-DD or YYYY-MM-DDTHH:MM:SS")
+
+
+def queue_timestamp(value):
+    """A job timestamp as the client gets it back, a string such as 2026-12-20T10:01:02.345Z, as a naive datetime.
+
+    The Z is json_util's: it writes the queue's naive local times as if they were UTC, so the digits
+    are the server's local time and are compared as such. None for a missing or unreadable one.
+    """
+    if isinstance(value, datetime.datetime):
+        return value.replace(tzinfo=None)
+    if not isinstance(value, str):
+        return None
+    try:
+        return datetime.datetime.fromisoformat(value).replace(tzinfo=None)
+    except ValueError:
+        return None
+
+
+def is_purgeable(job, created_before=None, finished_before=None):
+    """Whether DELETE /jobs with these cutoffs selects the job: every cutoff given narrows, a missing timestamp never matches."""
+    for value, cutoff in ((job.created_at, created_before), (job.finished_at, finished_before)):
+        if cutoff is None:
+            continue
+        timestamp = queue_timestamp(value)
+        if timestamp is None or not timestamp < cutoff:
+            return False
+    return True
+
+
+def queue_job_state(job):
+    """The state the queue gives a job as the client got it back, by the queues' own rule."""
+    try:
+        return LocalQueue._identifyJobState(job._data)
+    except (KeyError, TypeError):
+        return "unknown"
+
+
+def queue_cross_children(job):
+    """The (sample id, job id) pairs a cross compare combined, sorted by sample id; None for any other job."""
+    payload = job._data.get("payload") or {}
+    if payload.get("method") != "combineMatchesToCross":
+        return None
+    try:
+        children = sorted((str(sample_id), child_job_id) for sample_id, child_job_id in json.loads(payload["params"])["0"].items())
+    except (KeyError, TypeError, ValueError, AttributeError):
+        return None
+    return children if all(isinstance(child_job_id, str) for _, child_job_id in children) else None
+
+
+def queue_task_key(job, jobs_by_id):
+    """What a job has in common with its reruns: the method, parameters and input files that
+    MinHashIndex._rerun copies verbatim, unlike the descriptor, which takes the results version current
+    at the rerun. A cross compare's parameters name the jobs it combined, which its rerun replaces with
+    their reruns, so it is keyed by its samples and those jobs' keys instead; a combined job missing from
+    <jobs_by_id> (as under --method combineMatchesToCross) is keyed by its sample alone.
+    """
+    payload = job._data.get("payload") or {}
+    children = queue_cross_children(job)
+    if children is not None:
+        # an empty lookup for the combined jobs: a cross compare naming one is keyed by its samples
+        keyed = tuple((sample_id, None if child_job_id not in jobs_by_id else queue_task_key(jobs_by_id[child_job_id], {})) for sample_id, child_job_id in children)
+        return (payload.get("method"), keyed)
+    return (payload.get("method"), payload.get("params"), payload.get("file_params"))
+
+
+def queue_job_order(job):
+    """Sorts jobs by creation, by id where that ties or is missing (ids grow with creation as well)."""
+    return (queue_timestamp(job.created_at) or datetime.datetime.min, str(job.job_id))
+
+
+def confirm(question):
+    """Whether the person at the terminal answered y or yes; an end of input declines."""
+    try:
+        answer = input(f"{question} [y/N] ")
+    except EOFError:
+        return False
+    return answer.strip().lower() in ("y", "yes")
+
+
 ### Main Processing
 
 
@@ -307,6 +414,7 @@ class McritConsole:
         client_search.add_argument("search_term", type=str, help="Conduct a search with a given <search_term>.")
         client_queue = subparser_client.add_parser("queue", help="Inspection of the current processing queue.")
         client_queue.add_argument("--filter", type=str, help="Filter queue entries with this term.")
+        self._add_queue_action_arguments(client_queue)
 
     def run(self):
         ARGS = self.parser.parse_args()
@@ -392,6 +500,8 @@ class McritConsole:
                 print(printable(function_entry))
 
     def _handle_queue(self, args):
+        if self._handle_queue_action(args):
+            return
         result = self.client.getQueueData(filter=args.filter) or []
         for entry in result:
             job_id = entry.job_id
@@ -402,6 +512,136 @@ class McritConsole:
             method = entry.parameters
             progress = entry.progress
             print(printable(f"{job_id} {result_id} | {created} {started} {finished} | {method} - {progress}"))
+
+    def _add_queue_action_arguments(self, client_queue):
+        self.parser_client_queue = client_queue
+        actions = client_queue.add_mutually_exclusive_group()
+        actions.add_argument(
+            "--retry-failed",
+            action="store_true",
+            help="Rerun the failed jobs (with --filter: those matching it) that are the newest job of their task, through POST /jobs/{job_id}/rerun.",
+        )
+        actions.add_argument("--purge", action="store_true", help="Delete the jobs, and their results, selected by --finished-before and/or --created-before.")
+        client_queue.add_argument("--method", type=str, help="Only the jobs of this method, e.g. getMatchesForSample (only with --retry-failed or --purge).")
+        client_queue.add_argument(
+            "--finished-before",
+            type=parse_queue_cutoff,
+            metavar="AGE_OR_DATE",
+            help="With --purge: jobs finished before this, a duration back from now (30d, 12h, 90m) or a date (YYYY-MM-DD[THH:MM:SS], server time).",
+        )
+        client_queue.add_argument(
+            "--created-before",
+            type=parse_queue_cutoff,
+            metavar="AGE_OR_DATE",
+            help="With --purge: jobs created before this, in any state, queued and running ones included; same format as --finished-before.",
+        )
+        client_queue.add_argument("--dry-run", action="store_true", help="With --purge: print how many jobs would be deleted and delete none.")
+        client_queue.add_argument("--yes", action="store_true", help="With --retry-failed or --purge: do not ask for confirmation, as needed without a terminal.")
+
+    def _handle_queue_action(self, args):
+        """Run --retry-failed or --purge and answer True, or answer False for a plain listing; a flag that needs one of them is an argparse error."""
+        if not (args.retry_failed or args.purge):
+            given = [
+                flag for flag, value in (("--method", args.method), ("--finished-before", args.finished_before), ("--created-before", args.created_before)) if value is not None
+            ]
+            given += [flag for flag, value in (("--dry-run", args.dry_run), ("--yes", args.yes)) if value]
+            if given:
+                self.parser_client_queue.error(f"{', '.join(given)} only with --retry-failed or --purge")
+            return False
+        if args.retry_failed and (args.finished_before is not None or args.created_before is not None or args.dry_run):
+            self.parser_client_queue.error("--finished-before, --created-before and --dry-run only with --purge")
+        if args.purge and args.finished_before is None and args.created_before is None:
+            self.parser_client_queue.error("--purge needs --finished-before or --created-before, it would delete every job otherwise")
+        if args.purge and args.filter is not None:
+            self.parser_client_queue.error("--filter does not apply to --purge, DELETE /jobs selects by method and dates only")
+        # a cron job without --yes would otherwise wait for an answer nobody types
+        if not (args.yes or args.dry_run) and not sys.stdin.isatty():
+            sys.exit("Not confirmed: stdin is not a terminal, pass --yes to go ahead.")
+        if args.retry_failed:
+            self._handle_queue_retry_failed(args)
+        else:
+            self._handle_queue_purge(args)
+        return True
+
+    def _handle_queue_retry_failed(self, args):
+        failed_jobs = self.client.getQueueData(method=args.method, state="failed", filter=args.filter)
+        if failed_jobs is None:
+            print("Failed to retrieve the failed jobs from the server.")
+            return
+        if not failed_jobs:
+            print("No failed jobs to rerun.")
+            return
+        # a failed job stays next to its rerun, so only the newest job of a task is rerun: run twice, or
+        # from cron, every failed job would be rerun again otherwise, with every rerun that failed as well
+        jobs = self.client.getQueueData(method=args.method)
+        if jobs is None:
+            print("Failed to retrieve the queue from the server.")
+            return
+        jobs_by_id = {job.job_id: job for job in jobs}
+        newest = {}
+        for job in jobs + failed_jobs:
+            key = queue_task_key(job, jobs_by_id)
+            if key not in newest or queue_job_order(job) > queue_job_order(newest[key]):
+                newest[key] = job
+        to_rerun = []
+        num_skipped = 0
+        for job in failed_jobs:
+            latest = newest[queue_task_key(job, jobs_by_id)]
+            if latest.job_id == job.job_id:
+                to_rerun.append(job)
+                continue
+            num_skipped += 1
+            print(printable(f"already rerun: {job.job_id} {job.method} (newer job {latest.job_id}, {queue_job_state(latest)})"))
+        if to_rerun and not args.yes and not confirm(f"Rerun {len(to_rerun)} failed job(s)?"):
+            print("Aborted, no job was rerun.")
+            return
+        num_requeued = 0
+        # a cross compare reruns the jobs it combined as well, so those go after it and are not rerun twice
+        rerun_with_cross = {}
+        for job in sorted(to_rerun, key=lambda job: queue_cross_children(job) is None):
+            if job.job_id in rerun_with_cross:
+                num_skipped += 1
+                print(printable(f"already rerun: {job.job_id} {job.method} (with cross compare {rerun_with_cross[job.job_id]})"))
+                continue
+            new_job_id = self.client.requestJobRerun(job.job_id)
+            if new_job_id is None:
+                # a 404 or 409: gone meanwhile, no analysis (only those are rerun), or its input files are gone
+                print(printable(f"not rerun: {job.job_id} {job.method}"))
+                continue
+            num_requeued += 1
+            print(printable(f"requeued: {job.job_id} {job.method} as {new_job_id}"))
+            rerun_with_cross.update((child_job_id, job.job_id) for _, child_job_id in queue_cross_children(job) or [])
+        print(f"Requeued {num_requeued} of {len(failed_jobs)} failed job(s), skipped {num_skipped} already rerun.")
+
+    def _handle_queue_purge(self, args):
+        selection = " and ".join(
+            f"{label} {cutoff.strftime('%Y-%m-%dT%H:%M:%S')}"
+            for label, cutoff in (("created before", args.created_before), ("finished before", args.finished_before))
+            if cutoff is not None
+        )
+        if args.method is not None:
+            selection = printable(f"of method {args.method}, ") + selection
+        if args.dry_run or not args.yes:
+            # DELETE /jobs cannot count without deleting, so the count is taken from the listing
+            jobs = self.client.getQueueData(method=args.method)
+            if jobs is None:
+                print("Failed to retrieve the queue from the server.")
+                return
+            num_selected = sum(1 for job in jobs if is_purgeable(job, created_before=args.created_before, finished_before=args.finished_before))
+            if args.dry_run:
+                print(f"Dry run: {num_selected} job(s) {selection} would be deleted.")
+                return
+            if not num_selected:
+                print(f"No jobs {selection} to delete.")
+                return
+            if not confirm(f"Delete {num_selected} job(s) {selection}, with their results?"):
+                print("Aborted, no job was deleted.")
+                return
+        result = self.client.deleteQueueData(method=args.method, created_before=args.created_before, finished_before=args.finished_before)
+        if not isinstance(result, dict) or "num_deleted" not in result:
+            print("Failed to delete the jobs on the server.")
+            return
+        print(f"Deleted {result['num_deleted']} job(s) {selection}.")
 
     def _handle_query(self, args):
         # run a number of sanity checks first

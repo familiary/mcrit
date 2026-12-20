@@ -149,3 +149,31 @@ $ mcrit client queue
 64131888fbb4d9d4a029164d 6413188c15e4f20d519b35ba | 2023-03-16T13:24:24.707Z 2023-03-16T13:24:24.755Z 2023-03-16T13:24:28.366Z | addBinarySample(None, ca29de1dc8817868c93e54b09f557fe14e40083c0955294df5bd91f52ba469c8_unpacked, win.wannacry, , False, 0, 32) - 1
 641316eefbb4d9d4a029164a 641316f115e4f20d519b322b | 2023-03-16T13:17:34.834Z 2023-03-16T13:17:34.859Z 2023-03-16T13:17:37.238Z | addBinarySample(None, 766d7d591b9ec1204518723a1e5940fd6ac777f606ed64e731fd91b0b4c3d9fc_dump_0x10000000, win.contopee, , True, 268435456, 32) - 1
 ```
+
+`--retry-failed` reruns the failed jobs, optionally only those of one `--method` or matching `--filter`,
+through `POST /jobs/{job_id}/rerun`, and prints each requeued job id and method with the new job id.
+Only analyses (matching, unique blocks, cross compares) can be rerun; the server refuses the others,
+which are listed as `not rerun`. The failed job stays in the queue next to its rerun, so a failed job
+is only rerun while it is the newest job of its task (same method, parameters and input files; for a
+cross compare, the same samples and the same jobs for them), and is listed as `already rerun`
+otherwise. Running it again, or from cron, reruns nothing twice. A failed job a rerun cross compare
+combined is rerun with it. Under `--method combineMatchesToCross` the combined jobs are not listed,
+and cross compares of the same samples count as one task.
+
+`--purge` deletes jobs and their results through `DELETE /jobs`, selected by `--finished-before`
+and/or `--created-before` and optionally `--method`. Both take a duration back from now (`30d`, `12h`,
+`90m`) or a date (`YYYY-MM-DD` or `YYYY-MM-DDTHH:MM:SS`) in the server's local time. Failed and running
+jobs have no finish time, so `--finished-before` never selects them; `--created-before` selects jobs in
+any state, queued and running ones included. `--dry-run` prints how many jobs would be deleted.
+
+Both ask for confirmation unless `--yes` is given, and stop without a terminal to ask on:
+
+```bash
+$ mcrit client queue --purge --finished-before 30d --method getMatchesForSample --dry-run
+Dry run: 412 job(s) of method getMatchesForSample, finished before 2026-11-20T10:15:00 would be deleted.
+$ mcrit client queue --retry-failed --yes
+already rerun: 6413188cfbb4d9d4a0291650 getUniqueBlocks (newer job 6765a0f1f3876416bffad89c, finished)
+requeued: 64243b27f3876416bffad86e getMatchesForSample as 6765a1c2f3876416bffad8a1
+not rerun: 64131888fbb4d9d4a029164d addBinarySample
+Requeued 1 of 3 failed job(s), skipped 1 already rerun.
+```
