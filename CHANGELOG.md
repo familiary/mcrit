@@ -15,6 +15,20 @@ reasoning is still at hand, rather than reconstructing it from the commit log at
 
 ## [Unreleased]
 
+### Added
+
+- **`mcrit client doctor` checks a deployment's health in one command (#340).** It prints one
+  OK / WARN / FAIL line per check, with the endpoint or command that fixes a WARN or FAIL: the
+  server answering `/version`, `/status` reading its storage, samples with stale minhashes,
+  pichashes or picblockhashes, jobs queued with none in progress, failed jobs, and jobs in
+  progress for over 24 hours. It only reads and fixes nothing. `--json` prints the report as JSON;
+  the exit code is 1 on any FAIL and 0 otherwise, so it serves as a container health check. A
+  server it cannot reach is one FAIL line. `--timeout SECONDS` bounds each request's read, for
+  health checks that must not hang, and a read that runs out is a FAIL too; without it the read
+  stays unbounded, as `/status` on a large corpus can take minutes. Job ages are measured by this
+  machine's clock against the queue's server-local timestamps, so a client in another time zone
+  shifts the 24 hours.
+
 ### Fixed
 
 - **Minhashes and pichashes are stale by their own architecture's escaping (#345).** smda declares

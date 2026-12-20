@@ -139,6 +139,10 @@ Sample 2 (intel, 32 bit) - 3e6de9e2baacf930949647c399818e7a2caea2626df6a46840785
 ********************
 ```
 
+## Doctor
+
+`mcrit client doctor` checks a deployment's health and prints one `OK` / `WARN` / `FAIL` line per check, with the fix on WARN and FAIL; it only reads. `--json` prints the report as JSON, and the exit code is 1 on any FAIL (a WARN does not fail), so it can serve as a container health check. `--timeout SECONDS` bounds the read of each request, for health checks that must not hang; by default the read is unbounded, as `/status` on a large corpus can take minutes.
+
 ## Queue
 
 This command can be used to get a view on all queued jobs and their processing status, e.g.:
