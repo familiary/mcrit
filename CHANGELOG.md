@@ -15,6 +15,22 @@ reasoning is still at hand, rather than reconstructing it from the commit log at
 
 ## [Unreleased]
 
+### Added
+
+- **`mcrit client queue` can rerun failed jobs and purge old ones (#342).** `--retry-failed` reruns
+  the failed jobs, optionally of one `--method`, through `POST /jobs/{job_id}/rerun` and prints each
+  job id and method it requeued; the server only reruns analyses and refuses the rest, which are
+  listed as not rerun. A failed job is only rerun while it is the newest job of its task (method,
+  parameters and input files; for a cross compare, its samples and the jobs for them), so a second
+  run, or cron, does not rerun it again. With `--method combineMatchesToCross` the combined jobs are
+  not listed, and cross compares of the same samples count as one task.
+  `--purge` deletes through `DELETE /jobs` with `--finished-before` and/or `--created-before`,
+  each a duration (`30d`, `12h`, `90m`) or a date, and optionally `--method`. `--dry-run` prints
+  the count and deletes nothing; it is taken from the job listing, as `DELETE /jobs` cannot count,
+  and so is the count the confirmation shows. Both ask y/N unless `--yes` is given, and exit 1
+  without a terminal to ask on. A duration is measured on the client's clock against the server's
+  local timestamps, so it is off by any time zone difference between the two.
+
 ### Fixed
 
 - **Minhashes and pichashes are stale by their own architecture's escaping (#345).** smda declares
