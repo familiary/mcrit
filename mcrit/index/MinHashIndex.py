@@ -306,23 +306,33 @@ class MinHashIndex(QueueRemoteCaller(Worker)):
             if sample_ids and sample_id not in sample_ids:
                 continue
             sample_entry = storage.getSampleById(sample_id)
-            if sample_entry.family_id not in family_mapping:
-                count(len(json.dumps(sample_entry.family)))
-            family_mapping[sample_entry.family_id] = sample_entry.family
+            # the worker may delete samples while they are exported
+            if sample_entry is None:
+                continue
+            size_before = export_size
             sample_dict = sample_entry.toDict()
             sample_json = json.dumps(sample_dict)
             count(len(sample_json))
             if serialize:
-                exported_sample_entries[sample_entry.sha256] = [sample_json.encode()]
-                exported_function_entries[sample_entry.sha256], num_functions = self._serializeExportFunctions(storage, sample_id, compress_data, count)
+                sample_value = [sample_json.encode()]
+                functions_value, num_functions = self._serializeExportFunctions(storage, sample_id, compress_data, count)
             else:
                 function_entries = storage.getFunctionsBySampleId(sample_id) or []
                 functions_dict = {function_entry.function_id: function_entry.toDict() for function_entry in function_entries}
                 functions_value = compress_encode(json.dumps(functions_dict)) if compress_data else functions_dict
                 count(len(json.dumps(functions_value)))
-                exported_sample_entries[sample_entry.sha256] = sample_dict
-                exported_function_entries[sample_entry.sha256] = functions_value
+                sample_value = sample_dict
                 num_functions = len(function_entries)
+            # one deleted while it was read may have lost functions already, and an instance importing it
+            # without them would refuse the real sample as known (#395)
+            if not storage.isSampleComplete(sample_id):
+                export_size = size_before
+                continue
+            if sample_entry.family_id not in family_mapping:
+                count(len(json.dumps(sample_entry.family)))
+            family_mapping[sample_entry.family_id] = sample_entry.family
+            exported_sample_entries[sample_entry.sha256] = sample_value
+            exported_function_entries[sample_entry.sha256] = functions_value
             exported_data["content"]["num_samples"] += 1
             exported_data["content"]["num_functions"] += num_functions
         exported_data["content"]["num_families"] = len(family_mapping)

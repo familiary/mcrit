@@ -17,6 +17,9 @@ reasoning is still at hand, rather than reconstructing it from the commit log at
 
 ### Fixed
 
+- **An export leaves out a sample that is deleted while it runs (#395).** It failed with a 500, or
+  carried the sample without its functions; an instance importing that refused the real sample from
+  then on, since its hash was known.
 - **Minhashes and pichashes are stale by their own architecture's escaping (#345).** smda declares
   one `ESCAPER_DOWNWARD_COMPATIBILITY` for all escapers, and 5.0.2 raised it from 4.4.5 for an ARM
   change alone, so under smda 5.0.2 or newer every sample an older smda hashed counted as stale:
