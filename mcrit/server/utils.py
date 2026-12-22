@@ -16,6 +16,15 @@ def get_username(req):
     return req.get_header("username", default=None)
 
 
+def callback_options(req):
+    """The keyword arguments that hand a request's callback URL to the job it schedules (#338).
+
+    Empty for a request without one. The URL is the one JobCallbackMiddleware has checked.
+    """
+    callback_url = getattr(req.context, "callback_url", None)
+    return {} if callback_url is None else {"callback_url": callback_url}
+
+
 def db_log_msg(index, req, message, level=None):
     username = get_username(req) or "anonymous"
     if level is None:

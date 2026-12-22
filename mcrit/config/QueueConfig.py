@@ -1,5 +1,6 @@
-from dataclasses import dataclass
-from typing import Optional
+import os
+from dataclasses import dataclass, field
+from typing import List, Optional
 
 from mcrit.config.ConfigInterface import ConfigInterface
 from mcrit.queue.QueueFactory import QueueFactory
@@ -43,3 +44,25 @@ class QueueConfig(ConfigInterface):
     # of taking the host's memory from the other workers (#69). Needs /proc (Linux); ignored with
     # a warning elsewhere.
     QUEUE_SPAWNINGWORKER_CHILD_MAX_MEMORY: int = 0
+    # Job callbacks (#338): a request that schedules a job may name a callback_url, which gets one signed
+    # POST when the job has finished, failed or was terminated. Off while this list is empty: whoever may
+    # schedule a job could otherwise have a worker send requests into its network. An entry is a host name
+    # or IP address exactly as the URL has to name it, without wildcards; "host" allows the scheme's own
+    # port only (80 for http, 443 for https), "host:8443" or "[::1]:8443" exactly that port. Also read from
+    # MCRIT_CALLBACK_ALLOWED_HOSTS, comma separated. The server (which checks a URL when the job is
+    # scheduled) and the workers (which check it again and send) both need the list and the secret.
+    QUEUE_CALLBACK_ALLOWED_HOSTS: List[str] = field(default_factory=lambda: [host.strip() for host in os.getenv("MCRIT_CALLBACK_ALLOWED_HOSTS", "").split(",") if host.strip()])
+    # The secret callbacks are signed with, as Standard Webhooks writes one: "whsec_" followed by 24 to 64
+    # random bytes in base64 (python -c "import base64, os; print('whsec_' + base64.b64encode(os.urandom(32)).decode())").
+    # Better supplied as MCRIT_CALLBACK_SECRET than stored here. Without a usable one callbacks stay off.
+    QUEUE_CALLBACK_SECRET: Optional[str] = field(default_factory=lambda: os.getenv("MCRIT_CALLBACK_SECRET") or None, repr=False)
+    # seconds a receiver has to accept the connection and to answer
+    QUEUE_CALLBACK_TIMEOUT: int = 5
+    # seconds to wait before each retry; two entries make three attempts in all. Keep them above the timeout.
+    QUEUE_CALLBACK_RETRY_DELAYS: List[int] = field(default_factory=lambda: [10, 60])
+
+    def toDict(self):
+        # the signing secret is never handed out with the rest of the configuration
+        result = super().toDict()
+        result.pop("QUEUE_CALLBACK_SECRET", None)
+        return result

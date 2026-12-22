@@ -23,7 +23,7 @@ from mcrit.minhash.EscaperFingerprint import FINGERPRINT_UNAVAILABLE, getCompati
 from mcrit.minhash.MinHash import MinHash
 from mcrit.minhash.MinHasher import MinHasher
 from mcrit.queue.QueueFactory import QueueFactory
-from mcrit.queue.QueueRemoteCalls import JobNotFoundError, JobNotRerunnableError, QueueRemoteCaller, resubmit_payload
+from mcrit.queue.QueueRemoteCalls import JobNotFoundError, JobNotRerunnableError, QueueRemoteCaller, check_callback_url, resubmit_payload
 from mcrit.storage.FamilyEntry import FamilyEntry
 from mcrit.storage.FunctionEntry import FunctionEntry
 from mcrit.storage.MatchedFunctionEntry import MatchedFunctionEntry
@@ -746,7 +746,9 @@ class MinHashIndex(QueueRemoteCaller(Worker)):
     """
 
     #### NOT REDIRECTED ####
-    def addReport(self, smda_report, calculate_hashes=True, calculate_matches=False, username=None):
+    def addReport(self, smda_report, calculate_hashes=True, calculate_matches=False, username=None, callback_url=None):
+        # callback_url is called when the hashing job this answers has ended (#338); a report that schedules none has no callback
+        callback_url = check_callback_url(self.queue, callback_url)
         # checked before the lookup, where MongoDB would read an object as a query operator
         if not SampleEntry.isValidSha256(smda_report.sha256):
             raise ValueError("the report's sha256 is not 64 hex digits")
@@ -777,12 +779,12 @@ class MinHashIndex(QueueRemoteCaller(Worker)):
         LOGGER.info("Added %d function entries.", len(function_entries))
         job_id = None
         if calculate_hashes:
-            job_id = self.updateMinHashesForSample(sample_entry.sample_id, username=username)
+            job_id = self.updateMinHashesForSample(sample_entry.sample_id, username=username, callback_url=callback_url)
         return {"existed": False, "sample_info": sample_entry.toDict(), "job_id": job_id}
 
-    def addReportJson(self, report_json, calculate_hashes=True, calculate_matches=False, username=None):
+    def addReportJson(self, report_json, calculate_hashes=True, calculate_matches=False, username=None, callback_url=None):
         report = SmdaReport.fromDict(report_json)
-        return self.addReport(report, calculate_hashes=calculate_hashes, calculate_matches=calculate_matches, username=username)
+        return self.addReport(report, calculate_hashes=calculate_hashes, calculate_matches=calculate_matches, username=username, callback_url=callback_url)
 
     def addReportFile(self, report_filepath, calculate_hashes=True, calculate_matches=False):
         with open(report_filepath) as fin:
@@ -894,7 +896,9 @@ class MinHashIndex(QueueRemoteCaller(Worker)):
         knobs = dict(minhash_threshold=minhash_threshold, pichash_size=pichash_size, band_matches_required=band_matches_required, band_df_cutoff=band_df_cutoff)
         return self._submitMatchingJob("getMatchesForSampleVsGroup", (sample_id, other_sample_ids), knobs, job_options, with_shortlist=False)
 
-    def getMatchesCross(self, sample_ids: List[int], sample_group_only=False, force_recalculation=False, username=None, **params):
+    def getMatchesCross(self, sample_ids: List[int], sample_group_only=False, force_recalculation=False, username=None, callback_url=None, **params):
+        # the callback (#338) is for the combining job this answers, not for the jobs it waits on; refused before any is queued
+        callback_url = check_callback_url(self.queue, callback_url)
         sample_to_job_id = {}
         # a cross compare reads the named samples out of each child's report, so a shortlist -
         # ranked over the whole corpus - could only drop some of them: vs-group children take
@@ -917,7 +921,9 @@ class MinHashIndex(QueueRemoteCaller(Worker)):
             else:
                 job_id = self.getMatchesForSample(id, force_recalculation=force_recalculation, username=username, **params)
             sample_to_job_id[id] = job_id
-        return self.combineMatchesToCross(sample_to_job_id, await_jobs=[*sample_to_job_id.values()], force_recalculation=force_recalculation, username=username)
+        return self.combineMatchesToCross(
+            sample_to_job_id, await_jobs=[*sample_to_job_id.values()], force_recalculation=force_recalculation, username=username, callback_url=callback_url
+        )
 
     def getMatchesForSmdaFunction(
         self,
@@ -1014,7 +1020,7 @@ class MinHashIndex(QueueRemoteCaller(Worker)):
     # a job that is queued or running has its result still coming, a rerun would only compute it twice
     RERUNNABLE_STATES = ("finished", "failed", "terminated")
 
-    def rerunJob(self, job_id, username=None) -> str:
+    def rerunJob(self, job_id, username=None, callback_url=None) -> str:
         """Queue the finished, failed or terminated analysis <job_id> again, and answer the new job's id.
 
         The new job has the old one's method, arguments and input files, a descriptor computed with the
@@ -1023,14 +1029,16 @@ class MinHashIndex(QueueRemoteCaller(Worker)):
         combining job waits for those. Every job involved is checked before any is queued: raises
         JobNotFoundError for an unknown id, JobNotRerunnableError for a job that is queued or running, is
         no analysis, or whose input is no longer stored. A cross compare that fails to queue one of its
-        jobs deletes those it queued before, and raises what failed.
+        jobs deletes those it queued before, and raises what failed. <callback_url> is called once the new
+        job - of a cross compare, the combining one - has ended (#338).
         """
+        callback_url = check_callback_url(self.queue, callback_url)
         job = self.queue.get_job(job_id)
         if job is None:
             raise JobNotFoundError(f"There is no job with id {job_id}.")
         self._checkRerunnable(job)
         if job.method != "combineMatchesToCross":
-            return self._rerun(job, username)
+            return self._rerun(job, username, callback_url=callback_url)
         params = json.loads(job.payload["params"])
         children = {}
         for sample_id, child_job_id in params["0"].items():
@@ -1044,7 +1052,7 @@ class MinHashIndex(QueueRemoteCaller(Worker)):
         try:
             for sample_id, child in children.items():
                 params["0"][sample_id] = self._rerun(child, username)
-            return self._rerun(job, username, params=params, await_jobs=list(params["0"].values()))
+            return self._rerun(job, username, params=params, await_jobs=list(params["0"].values()), callback_url=callback_url)
         except Exception:
             # no combining job waits for the jobs queued so far, they would only be computed for nobody;
             # deleting them releases their files too, a job that failed to queue gave up its claims itself
@@ -1059,9 +1067,9 @@ class MinHashIndex(QueueRemoteCaller(Worker)):
         if state not in self.RERUNNABLE_STATES:
             raise JobNotRerunnableError(f"Job {job.job_id} is {state.replace('_', ' ')}, only a finished, failed or terminated job can be rerun.")
 
-    def _rerun(self, job, username, params=None, await_jobs=None) -> str:
+    def _rerun(self, job, username, params=None, await_jobs=None, callback_url=None) -> str:
         results_version = getattr(Worker, job.method).results_version
-        return resubmit_payload(self, job.payload, results_version=results_version, params=params, await_jobs=await_jobs, username=username)
+        return resubmit_payload(self, job.payload, results_version=results_version, params=params, await_jobs=await_jobs, username=username, callback_url=callback_url)
 
     #### SIMPLE LOOKUPS ####
     def getFamily(self, family_id):

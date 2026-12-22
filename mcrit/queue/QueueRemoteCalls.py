@@ -1,3 +1,4 @@
+import copy
 import hashlib
 import json
 import logging
@@ -12,6 +13,7 @@ from typing import Iterator, List, Optional
 import pymongo.errors
 
 from mcrit.libs.memory import return_freed_memory
+from mcrit.queue.callbacks import CallbackUrlError, describeCallbacks
 
 # Only do basicConfig if no handlers have been configured
 if not logging.root.handlers:
@@ -44,7 +46,7 @@ class BaseRemoteCallerClass:
         )
         # the filter is part of the query, so a page is a page of the matches (fkie-cad/mcritweb#57)
         jobs = self.queue.get_jobs(start_index, limit, method=method, state=state, ascending=ascending, filter=filter, username=username, sample_ids=sample_ids, job_ids=job_ids)
-        return [job._data for job in jobs]
+        return [public_job_data(job._data) for job in jobs]
 
     def getQueueCount(self, method=None, state=None, filter=None, username=None, sample_ids=None, job_ids=None) -> int:
         LOGGER.debug(f"called getQueueCount(method={method}, state={state}, filter={filter}, username={username}, sample_ids={sample_ids}, job_ids={job_ids}):")
@@ -66,7 +68,7 @@ class BaseRemoteCallerClass:
         LOGGER.debug("called GetJobData: %s", job_id)
         job_info = self.queue.get_job(job_id)
         if job_info:
-            return self.queue.get_job(job_id)._data
+            return public_job_data(job_info._data)
 
     def getResultForJob(self, job_id):
         result = None
@@ -173,8 +175,12 @@ def RemotifyFunctionWrapper(function):
     # remote call proxy
     # username is who asked for the job (fkie-cad/mcritweb#37): it is recorded on the job document and is not
     # part of the descriptor, so a request by another user is still served from the cache
-    def remote_call_function(self, *params, await_jobs=None, force_recalculation=False, username=None, **kwparams):
+    # callback_url is called once the job has ended (#338). Like username it is no part of the descriptor, so a
+    # request answered from an existing job has its callback kept with that job
+    def remote_call_function(self, *params, await_jobs=None, force_recalculation=False, username=None, callback_url=None, **kwparams):
         name = function.__name__
+        # refused before anything is uploaded or queued
+        callback_url = check_callback_url(self.queue, callback_url)
 
         # join file locations:
         file_locations = function.kwfile_locations + function.file_locations
@@ -190,7 +196,8 @@ def RemotifyFunctionWrapper(function):
         # Evaluate Cached jobs
         if not force_recalculation:
             cachedJobId = self.queue.get_cached_job_id({"descriptor": descriptor})
-            if cachedJobId is not None:
+            # a cached job that was deleted since it was looked up could not take the callback, and is not answered
+            if cachedJobId is not None and attach_callback(self.queue, cachedJobId, callback_url):
                 return str(cachedJobId)
 
         # Upload
@@ -204,6 +211,7 @@ def RemotifyFunctionWrapper(function):
 
         # Add job ids to parameters
         add_job_id_to_files(self, job_id, grid_params)
+        attach_callback(self.queue, job_id, callback_url)
 
         return job_id
 
@@ -211,6 +219,33 @@ def RemotifyFunctionWrapper(function):
 
 
 ### Helper functions
+def public_job_data(data):
+    """A job document as it is answered: its callbacks without the path and query of their URLs, or their bodies."""
+    if not data.get("callbacks"):
+        return data
+    # copy.copy keeps a LocalQueue job the defaultdict it is
+    shown = copy.copy(data)
+    shown["callbacks"] = describeCallbacks(data["callbacks"])
+    return shown
+
+
+def check_callback_url(queue, callback_url):
+    """The callback URL as it is stored, None for None, or CallbackUrlError if this queue does not call it (#338)."""
+    if callback_url is None:
+        return None
+    callbacks = getattr(queue, "callbacks", None)
+    if callbacks is None:
+        raise CallbackUrlError("Job callbacks are not enabled on this instance.")
+    return callbacks.check(callback_url)
+
+
+def attach_callback(queue, job_id, callback_url) -> bool:
+    """Keep a checked callback URL with the job; False only if there was one and the job no longer exists."""
+    if callback_url is None:
+        return True
+    return queue.callbacks.schedule(job_id, callback_url) is not None
+
+
 def sha256(data):
     return hashlib.sha256(data).hexdigest()
 
@@ -297,7 +332,7 @@ def add_job_id_to_files(self, job_id, grid_params):
         self.queue.add_job_id_to_file(job_id, val)
 
 
-def resubmit_payload(self, payload, results_version=None, params=None, await_jobs=None, username=None):
+def resubmit_payload(self, payload, results_version=None, params=None, await_jobs=None, username=None, callback_url=None):
     """Queue a new job from a stored job's payload, as remote_call_function does with force_recalculation.
 
     The new job gets the stored method and file parameters, and the stored parameters unless <params>
@@ -306,8 +341,10 @@ def resubmit_payload(self, payload, results_version=None, params=None, await_job
     uploaded again: each is claimed by its id, as upload_file_params claims one by its hash, and then
     linked to the new job, so deleting either job keeps the files the other one needs. A file that is
     gone, or retired on its way out, raises JobNotRerunnableError, and nothing is queued. Whatever
-    fails, the claims not yet handed to the new job are given up again.
+    fails, the claims not yet handed to the new job are given up again. <callback_url> is called once
+    the new job has ended (#338).
     """
+    callback_url = check_callback_url(self.queue, callback_url)
     if params is None:
         params = json.loads(payload["params"])
     grid_params = json.loads(payload["file_params"])
@@ -333,6 +370,7 @@ def resubmit_payload(self, payload, results_version=None, params=None, await_job
         for file_id in claimed:
             self.queue.release_file(file_id)
         raise
+    attach_callback(self.queue, job_id, callback_url)
     return job_id
 
 
@@ -512,9 +550,16 @@ class QueueRemoteCallee(BaseRemoteCallerClass):
             # this process takes the next job; a spawning worker's job process ends instead
             return_freed_memory()
 
+    def _startCallbacks(self):
+        """Have the callbacks of ended jobs sent next to the job loop (#338), by any worker that polls the queue."""
+        callbacks = getattr(self.queue, "callbacks", None)
+        if callbacks is not None:
+            callbacks.start()
+
     def run(self):
         self._alive = True
         self._needs_lock_reconcile = False
+        self._startCallbacks()
         backoff_seconds = 1
         while self._alive:
             try:

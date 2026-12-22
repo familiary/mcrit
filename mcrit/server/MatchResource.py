@@ -1,7 +1,7 @@
 import falcon
 
 from mcrit.index.MinHashIndex import MAX_CROSS_COMPARE_SAMPLES, MinHashIndex
-from mcrit.server.utils import db_log_msg, get_username, jsonify, readMatchingParams, timing
+from mcrit.server.utils import callback_options, db_log_msg, get_username, jsonify, readMatchingParams, timing
 
 
 class MatchResource:
@@ -25,7 +25,7 @@ class MatchResource:
             db_log_msg(self.index, req, "MatchResource.on_get_sample - failed - unknown sample_id.")
             return
 
-        sample_matches = self.index.getMatchesForSample(sample_id, username=get_username(req), **parameters)
+        sample_matches = self.index.getMatchesForSample(sample_id, username=get_username(req), **callback_options(req), **parameters)
         resp.data = jsonify({"status": "successful", "data": sample_matches})
         db_log_msg(self.index, req, "MatchResource.on_get_sample - success.")
         # resp.status = falcon.HTTP_202
@@ -50,7 +50,7 @@ class MatchResource:
             resp.data = jsonify({"status": "failed", "data": {"message": f"A cross compare takes at most {MAX_CROSS_COMPARE_SAMPLES} samples."}})
             db_log_msg(self.index, req, "MatchResource.on_get_sample_cross - failed - too many sample_ids.")
             return
-        cross_matches = self.index.getMatchesCross(sample_ids_list, username=get_username(req), **parameters)
+        cross_matches = self.index.getMatchesCross(sample_ids_list, username=get_username(req), **callback_options(req), **parameters)
         resp.data = jsonify({"status": "successful", "data": cross_matches})
         db_log_msg(self.index, req, "MatchResource.on_get_sample_cross - success.")
 
@@ -71,7 +71,7 @@ class MatchResource:
             resp.status = falcon.HTTP_404
             db_log_msg(self.index, req, "MatchResource.on_get_sample_vs - failed - unknown sample_id.")
             return
-        sample_matches = self.index.getMatchesForSampleVs(sample_id, sample_id_b, username=get_username(req), **parameters)
+        sample_matches = self.index.getMatchesForSampleVs(sample_id, sample_id_b, username=get_username(req), **callback_options(req), **parameters)
         resp.data = jsonify({"status": "successful", "data": sample_matches})
         db_log_msg(self.index, req, "MatchResource.on_get_sample_vs - success.")
 

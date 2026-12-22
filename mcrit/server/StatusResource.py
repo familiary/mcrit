@@ -4,7 +4,7 @@ import re
 import falcon
 
 from mcrit.index.MinHashIndex import ImportRejected, MinHashIndex
-from mcrit.server.utils import db_log_msg, get_username, jsonify, timing
+from mcrit.server.utils import callback_options, db_log_msg, get_username, jsonify, timing
 from mcrit.storage.StorageInterface import BAND_DF_CUTOFF_MAX
 
 
@@ -119,7 +119,7 @@ class StatusResource:
         # over the whole corpus the worker also finishes the samples it hashed, as hashing on
         # submission does; the job stays updateMinHashes(None) as in 1.16, so workers and listings
         # of either version, MCRITweb's job pages included, take it as they did
-        minhash_report = self.index.updateMinHashes(None, force_recalculation=True, username=get_username(req))
+        minhash_report = self.index.updateMinHashes(None, force_recalculation=True, username=get_username(req), **callback_options(req))
         resp.data = jsonify({"status": "successful", "data": minhash_report})
         db_log_msg(self.index, req, "StatusResource.on_get_complete_minhashes - success.")
         return
@@ -127,7 +127,7 @@ class StatusResource:
     @timing
     def on_get_rebuild_index(self, req, resp):
         """Schedule a job that drops the band index and rebuilds it from the stored minhashes. Answers the job id."""
-        index_report = self.index.rebuildIndex(force_recalculation=True, username=get_username(req))
+        index_report = self.index.rebuildIndex(force_recalculation=True, username=get_username(req), **callback_options(req))
         resp.data = jsonify({"status": "successful", "data": index_report})
         db_log_msg(self.index, req, "StatusResource.on_get_rebuild_index - success.")
         return
@@ -135,7 +135,7 @@ class StatusResource:
     @timing
     def on_get_rebuild_picblockhash_index(self, req, resp):
         """Schedule a job that rebuilds the inverted picblockhash index getUniqueBlocks reads. Answers the job id."""
-        index_report = self.index.rebuildPicBlockHashIndex(force_recalculation=True)
+        index_report = self.index.rebuildPicBlockHashIndex(force_recalculation=True, **callback_options(req))
         resp.data = jsonify({"status": "successful", "data": index_report})
         db_log_msg(self.index, req, "StatusResource.on_get_rebuild_picblockhash_index - success.")
         return
@@ -143,7 +143,7 @@ class StatusResource:
     @timing
     def on_get_rebuild_function_range_index(self, req, resp):
         """Schedule a job that rebuilds the function->sample range index two-stage matching needs. Answers the job id."""
-        index_report = self.index.rebuildFunctionRangeIndex(force_recalculation=True)
+        index_report = self.index.rebuildFunctionRangeIndex(force_recalculation=True, **callback_options(req))
         resp.data = jsonify({"status": "successful", "data": index_report})
         db_log_msg(self.index, req, "StatusResource.on_get_rebuild_function_range_index - success.")
         return
@@ -151,7 +151,7 @@ class StatusResource:
     @timing
     def on_get_rebuild_band_df_index(self, req, resp):
         """Schedule a job that stores and indexes each band's posting-list length, so STORAGE_BAND_DF_CUTOFF can skip from the index. Answers the job id."""
-        index_report = self.index.rebuildBandDfIndex(force_recalculation=True)
+        index_report = self.index.rebuildBandDfIndex(force_recalculation=True, **callback_options(req))
         resp.data = jsonify({"status": "successful", "data": index_report})
         db_log_msg(self.index, req, "StatusResource.on_get_rebuild_band_df_index - success.")
         return
@@ -176,7 +176,7 @@ class StatusResource:
             resp.data = jsonify({"status": "failed", "data": {"message": "dry_run=true or dry_run=false has to be given in the query string."}})
             db_log_msg(self.index, req, f"StatusResource.{endpoint} - failed - invalid dry_run.")
             return
-        job_id = sweep_method(dry_run == "true", force_recalculation=True)
+        job_id = sweep_method(dry_run == "true", force_recalculation=True, **callback_options(req))
         resp.data = jsonify({"status": "successful", "data": job_id})
         db_log_msg(self.index, req, f"StatusResource.{endpoint} - success.")
 
@@ -196,14 +196,14 @@ class StatusResource:
                 resp.data = jsonify({"status": "failed", "data": {"message": f"band_df_cutoff must be an integer from 0 to {BAND_DF_CUTOFF_MAX}."}})
                 db_log_msg(self.index, req, "StatusResource.on_get_band_df_cutoff_coverage - failed - invalid band_df_cutoff.")
                 return
-        job_id = self.index.getBandDfCutoffCoverage(band_df_cutoff=band_df_cutoff, force_recalculation=True, username=get_username(req))
+        job_id = self.index.getBandDfCutoffCoverage(band_df_cutoff=band_df_cutoff, force_recalculation=True, username=get_username(req), **callback_options(req))
         resp.data = jsonify({"status": "successful", "data": job_id})
         db_log_msg(self.index, req, "StatusResource.on_get_band_df_cutoff_coverage - success.")
         return
 
     def on_post_recompute_family_stats(self, req, resp):
         """Schedule a job that sets every family's sample, function and library counters from the collections, recreating missing family documents. Answers the job id."""
-        job_id = self.index.recomputeFamilyStats(force_recalculation=True)
+        job_id = self.index.recomputeFamilyStats(force_recalculation=True, **callback_options(req))
         resp.data = jsonify({"status": "successful", "data": job_id})
         db_log_msg(self.index, req, "StatusResource.on_post_recompute_family_stats - success.")
         return
@@ -211,7 +211,7 @@ class StatusResource:
     @timing
     def on_get_recalculate_pichashes(self, req, resp):
         """Schedule a job that recalculates the pichashes of every sample hashed with an older smda. Answers the job id."""
-        index_report = self.index.recalculatePicHashes(force_recalculation=True, username=get_username(req))
+        index_report = self.index.recalculatePicHashes(force_recalculation=True, username=get_username(req), **callback_options(req))
         resp.data = jsonify({"status": "successful", "data": index_report})
         db_log_msg(self.index, req, "StatusResource.on_get_recalculate_pichashes - success.")
         return
@@ -219,7 +219,7 @@ class StatusResource:
     @timing
     def on_post_repair_minhashes(self, req, resp):
         """Schedule a job that rehashes only the samples whose minhashes an older smda escaper produced (see ``num_samples_with_stale_minhashes`` in the status). Answers the job id."""
-        job_id = self.index.repairMinHashes(force_recalculation=True)
+        job_id = self.index.repairMinHashes(force_recalculation=True, **callback_options(req))
         resp.data = jsonify({"status": "successful", "data": job_id})
         db_log_msg(self.index, req, "StatusResource.on_post_repair_minhashes - success.")
         return
@@ -227,7 +227,7 @@ class StatusResource:
     @timing
     def on_get_recalculate_minhashes(self, req, resp):
         """Schedule a job that drops every minhash and recalculates all of them. Answers the job id."""
-        index_report = self.index.recalculateMinHashes(force_recalculation=True, username=get_username(req))
+        index_report = self.index.recalculateMinHashes(force_recalculation=True, username=get_username(req), **callback_options(req))
         resp.data = jsonify({"status": "successful", "data": index_report})
         db_log_msg(self.index, req, "StatusResource.on_get_recalculate_minhashes - success.")
         return

@@ -6,7 +6,7 @@ import unicodedata
 import falcon
 
 from mcrit.index.MinHashIndex import MinHashIndex
-from mcrit.server.utils import db_log_msg, get_username, jsonify, timing
+from mcrit.server.utils import callback_options, db_log_msg, get_username, jsonify, timing
 
 
 class SampleResource:
@@ -101,7 +101,7 @@ class SampleResource:
             resp.status = falcon.HTTP_404
             db_log_msg(self.index, req, f"SampleResource.on_delete - failed - unknown sample_id: {sample_id}.")
             return
-        successful = self.index.deleteSample(sample_id, force_recalculation=True, username=get_username(req))
+        successful = self.index.deleteSample(sample_id, force_recalculation=True, username=get_username(req), **callback_options(req))
         if successful:
             resp.data = jsonify({"status": "successful", "data": successful})
             resp.status = falcon.HTTP_202
@@ -143,7 +143,7 @@ class SampleResource:
                 information_update["is_library"] = True
             elif information_update["is_library"] in ["False", "false", "0", 0]:
                 information_update["is_library"] = False
-        successful = self.index.modifySample(sample_id, information_update, force_recalculation=True, username=get_username(req))
+        successful = self.index.modifySample(sample_id, information_update, force_recalculation=True, username=get_username(req), **callback_options(req))
         if successful:
             resp.data = jsonify({"status": "successful", "data": {"message": "Sample modified."}})
             resp.status = falcon.HTTP_202
@@ -169,7 +169,7 @@ class SampleResource:
             return
         username = req.get_header("username", default="anonymous")
         try:
-            summary = self.index.addReportJson(req.media, username=username)
+            summary = self.index.addReportJson(req.media, username=username, **callback_options(req))
         except ValueError as error:
             # a report smda refuses as malformed, or one stating a sha256 that is not 64 hex digits or a
             # pic_hash that cannot be stored
@@ -243,7 +243,9 @@ class SampleResource:
         binary_sha256 = hashlib.sha256(binary).hexdigest()
         sample_entry = self.index.getSampleBySha256(binary_sha256)
         if sample_entry is None:
-            job_id = self.index.addBinarySample(binary, filename, family, version, is_dump, base_address, bitness, force_recalculation=True, username=get_username(req))
+            job_id = self.index.addBinarySample(
+                binary, filename, family, version, is_dump, base_address, bitness, force_recalculation=True, username=get_username(req), **callback_options(req)
+            )
             resp.data = jsonify({"status": "successful", "data": job_id})
             resp.status = falcon.HTTP_202
             db_log_msg(self.index, req, f"SampleResource.on_post_submit_binary - success - with job_id: {job_id}.")

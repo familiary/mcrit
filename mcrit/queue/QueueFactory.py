@@ -1,3 +1,4 @@
+from mcrit.queue.callbacks import CallbackPolicy, JobCallbacks
 from mcrit.queue.retention import TRANSIENT_JOB_METHODS
 
 
@@ -30,4 +31,6 @@ class QueueFactory:
         queue.clean_interval = queue_config.QUEUE_CLEAN_INTERVAL
         queue.retention_seconds = getattr(queue_config, "QUEUE_TRANSIENT_JOB_RETENTION_SECONDS", 0)
         queue.transient_methods = TRANSIENT_JOB_METHODS
+        # job callbacks (#338); off unless the config lists hosts and has a signing secret
+        queue.callbacks = JobCallbacks(queue, CallbackPolicy.fromConfig(queue_config))
         return queue

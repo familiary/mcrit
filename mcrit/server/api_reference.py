@@ -223,6 +223,15 @@ def render(entries: List[Dict]) -> str:
         "`sample_ids` and `job_ids`, whose repeats read as their comma-joined form. Job and result ids in the paths of `/jobs/{job_id}` "
         "and `/results/{result_id}` are 24 hex digits in either case.",
         "",
+        "Every endpoint that schedules a job also takes `callback_url`: once the job has finished, failed or was terminated, one `POST` goes "
+        "to that URL (#338). It is refused with a 400 unless its host and port are listed in `QUEUE_CALLBACK_ALLOWED_HOSTS` (empty by default, "
+        "which turns callbacks off), and on any other endpoint. The body is "
+        '`{"type": "job.finished" | "job.failed" | "job.terminated", "timestamp": ..., "data": {"job_id", "method", "state", "result_id", "error"}}`, '
+        "signed as [Standard Webhooks](https://www.standardwebhooks.com) describes: the headers `webhook-id`, `webhook-timestamp` and "
+        "`webhook-signature` (`v1`, HMAC-SHA256 over `id.timestamp.body` with `QUEUE_CALLBACK_SECRET`). A delivery that is not answered with a "
+        "2xx within `QUEUE_CALLBACK_TIMEOUT` is tried twice more, after 10 and 60 seconds, under the same `webhook-id`; redirects are not "
+        "followed. A job lists its callbacks, with their state and the URL cut down to scheme, host and port, under `callbacks`.",
+        "",
         "| Method | Path | Description | Client |",
         "|---|---|---|---|",
     ]

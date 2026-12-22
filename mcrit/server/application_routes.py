@@ -9,6 +9,8 @@ import falcon
 
 from mcrit.config.McritConfig import McritConfig
 from mcrit.index.MinHashIndex import MinHashIndex
+from mcrit.queue.callbacks import CallbackUrlError
+from mcrit.queue.QueueRemoteCalls import check_callback_url
 from mcrit.server.FamilyResource import FamilyResource
 
 from .BlocksResource import BlocksResource
@@ -179,6 +181,72 @@ class RepeatedParameterMiddleware:
         resp.complete = True
 
 
+# the requests that schedule a job, each of which takes a callback_url for when that job has ended (#338)
+JOB_CALLBACK_ROUTES = frozenset(
+    {
+        ("GET", "/complete_minhashes"),
+        ("GET", "/rebuild_index"),
+        ("GET", "/rebuild_picblockhash_index"),
+        ("GET", "/rebuild_function_range_index"),
+        ("GET", "/rebuild_band_df_index"),
+        ("GET", "/band_df_cutoff_coverage"),
+        ("GET", "/recalculate_pichashes"),
+        ("GET", "/recalculate_minhashes"),
+        ("POST", "/recompute_family_stats"),
+        ("POST", "/delete_orphaned_queue_files"),
+        ("POST", "/delete_orphaned_sample_binaries"),
+        ("POST", "/repair_minhashes"),
+        ("PUT", "/families/{family_id:int}"),
+        ("DELETE", "/families/{family_id:int}"),
+        ("POST", "/samples"),
+        ("POST", "/samples/binary"),
+        ("PUT", "/samples/{sample_id:int}"),
+        ("DELETE", "/samples/{sample_id:int}"),
+        ("GET", "/matches/sample/{sample_id:int}"),
+        ("GET", "/matches/sample/cross/{sample_ids}"),
+        ("GET", "/matches/sample/{sample_id:int}/{sample_id_b:int}"),
+        ("GET", "/uniqueblocks/samples/{comma_separated_sample_ids}"),
+        ("POST", "/uniqueblocks/samples/{comma_separated_sample_ids}"),
+        ("GET", "/uniqueblocks/family/{family_id:int}"),
+        ("POST", "/uniqueblocks/family/{family_id:int}"),
+        ("POST", "/query"),
+        ("POST", "/query/binary"),
+        ("POST", "/query/binary/mapped/{base_address}"),
+        ("POST", "/jobs/{job_id}/rerun"),
+    }
+)
+
+
+class JobCallbackMiddleware:
+    """Check the ``callback_url`` of a request before its responder runs, so that nothing is scheduled for a refused one (#338).
+
+    A URL this instance does not call answers 400 saying why: callbacks are off unless hosts are
+    listed in QUEUE_CALLBACK_ALLOWED_HOSTS, and then only http(s) URLs to exactly those hosts and
+    ports are taken. So does one on a request that schedules no job, which would otherwise wait for
+    a callback that never comes. The checked URL is handed to the responder as callback_options(req).
+    """
+
+    def __init__(self, index):
+        self.index = index
+
+    def process_resource(self, req, resp, resource, params):
+        if "callback_url" not in req.params:
+            return
+        if (req.method, req.uri_template) not in JOB_CALLBACK_ROUTES:
+            message = "callback_url is only taken by the requests that schedule a job."
+        else:
+            try:
+                req.context.callback_url = check_callback_url(self.index.queue, req.params["callback_url"])
+                return
+            except CallbackUrlError as error:
+                message = str(error)
+        # the URL itself is not logged: its path or query may be a token of the receiver
+        LOGGER.info("Refused %s %s: %s", req.method, req.path, message)
+        resp.status = falcon.HTTP_400
+        resp.data = jsonify({"status": "failed", "data": {"message": message}})
+        resp.complete = True
+
+
 def create_index():
     # TODO we will want to load config values and everyting from the database instead of initializing everytime here
     index = MinHashIndex()
@@ -205,7 +273,7 @@ def get_app():
     query_resource = QueryResource(index)
     job_resource = JobResource(index)
 
-    _app = falcon.App(middleware=[CrossSiteRequestMiddleware(), AuthMiddleware(), RepeatedParameterMiddleware()])
+    _app = falcon.App(middleware=[CrossSiteRequestMiddleware(), AuthMiddleware(), RepeatedParameterMiddleware(), JobCallbackMiddleware(index)])
     _app.req_options.strip_url_path_trailing_slash = True
     _app.add_route("/", status_resource)
     _app.add_route("/status", status_resource, suffix="status")

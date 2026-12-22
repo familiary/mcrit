@@ -388,6 +388,8 @@ class LocalQueue:
         self.retention_seconds: float = 0
         self.transient_methods: frozenset = frozenset()
         self.max_attempts = 1
+        # as MongoQueue: set by QueueFactory
+        self.callbacks: Any = None
 
     def _setup_empty_queue(self):
         self._jobs: Dict[str, Any] = defaultdict(lambda: None)

@@ -77,6 +77,8 @@ The API requires no authentication unless `MCRIT_AUTH_TOKEN` is set, in which ca
 Without a token, requests that come from a web browser are also held to the address they were made to: the `Host` has to be an IP address, `localhost` or a name listed in `MCRIT_ALLOWED_HOSTS` (comma-separated, `*` allows any), cross-site requests are refused, and the GET routes that schedule a job (such as `/rebuild_index` or `/matches/sample/<id>`) are not served to a browser at all.
 API clients such as `McritClient` and MCRITweb are not affected.
 
+A request that schedules a job can name a `callback_url` that is told when the job has ended, instead of polling for it. This is off until the hosts that may be called and a signing secret are configured, see [docs/job-callbacks.md](docs/job-callbacks.md).
+
 
 ## Interaction
 
