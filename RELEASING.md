@@ -45,7 +45,7 @@ nothing is written twice.
 1. Check that `main` is green and that everything meant for the release has merged.
 2. In one commit on a branch, then merged through a PR:
    - set the new version in `pyproject.toml` (`[project].version`) and `mcrit/config/McritConfig.py` (`VERSION`, served by
-`/version`);
+`/version`), and run `python -m mcrit.server.api_reference`, since `mcrit/server/openapi.json` states it;
    - in `CHANGELOG.md`, rename `## [Unreleased]` to `## [X.Y.Z] - YYYY-MM-DD`, drop the empty
      subsections, open a fresh empty `## [Unreleased]` above it, and update the compare links at
      the foot of the file.

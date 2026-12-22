@@ -157,6 +157,8 @@ jobs:
           # would pass on a wheel that ships no code at all
           cd /tmp
           /tmp/clean-install/bin/python -c "from mcrit.storage.StorageFactory import StorageFactory; from mcrit.server.wsgi import app; import mcrit.__main__; print('production imports resolve against declared dependencies only')"
+          # GET /openapi.json serves a file that has to be in the wheel
+          /tmp/clean-install/bin/python -c "import json; from mcrit.server.StatusResource import OPENAPI_DOCUMENT; json.load(open(OPENAPI_DOCUMENT))"
           # bare `mcrit` prints its usage line and exits 0 - enough to show the console script and
           # its import chain resolve, without starting a server or needing a database
           /tmp/clean-install/bin/mcrit | grep -q "server, worker, spawningworker, client"

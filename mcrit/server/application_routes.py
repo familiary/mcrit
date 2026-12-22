@@ -194,8 +194,10 @@ def create_index():
     return index
 
 
-def get_app():
-    index = create_index()
+def get_app(index=None):
+    # index is given where only the route table is wanted (api_reference), so that no storage is opened
+    if index is None:
+        index = create_index()
     status_resource = StatusResource(index)
     family_resource = FamilyResource(index)
     sample_resource = SampleResource(index)
@@ -210,6 +212,7 @@ def get_app():
     _app.add_route("/", status_resource)
     _app.add_route("/status", status_resource, suffix="status")
     _app.add_route("/version", status_resource, suffix="version")
+    _app.add_route("/openapi.json", status_resource, suffix="openapi")
     _app.add_route("/config", status_resource, suffix="config")
     _app.add_route("/export", status_resource, suffix="export")
     _app.add_route("/export/{comma_separated_sample_ids}", status_resource, suffix="export_selection")

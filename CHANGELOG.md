@@ -15,6 +15,18 @@ reasoning is still at hand, rather than reconstructing it from the commit log at
 
 ## [Unreleased]
 
+### Added
+
+- **The REST API has an OpenAPI 3.2 description, served at `GET /openapi.json` (#335).** It is
+  generated with `docs/api_reference.md` by `python -m mcrit.server.api_reference`, ships in the
+  package, answers 304 to a matching `If-None-Match`, and needs the `apitoken` header like every
+  other route when a token is set. Operations that queue a job carry `x-mcrit-job`, and those
+  `McritClient` calls name the method in `x-mcrit-client`.
+  `mcrit/server/openapi.arazzo.json` describes the submit, poll and fetch-result loop. Paths,
+  query parameters and statuses are read from the code; response data is typed only where it is
+  plain, so match reports and stored entries are just objects to a client generator. Tools without
+  3.2 support yet may need the `openapi` string changed to 3.1. No new runtime dependency.
+
 ### Fixed
 
 - **Minhashes and pichashes are stale by their own architecture's escaping (#345).** smda declares

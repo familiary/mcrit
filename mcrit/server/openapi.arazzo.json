@@ -1,0 +1,75 @@
+{
+  "arazzo": "1.1.0",
+  "info": {
+    "title": "MCRIT submit, poll, fetch result",
+    "summary": "Start a matching job and wait for its result.",
+    "description": "A job's result is null until the job has finished. A job that was terminated or has no attempts left never gets one, and ends the workflow.",
+    "version": "1.0.0"
+  },
+  "sourceDescriptions": [{"name": "mcrit", "url": "./openapi.json", "type": "openapi"}],
+  "workflows": [
+    {
+      "workflowId": "matchSample",
+      "summary": "Match a stored sample against the corpus.",
+      "inputs": {"type": "object", "required": ["sample_id"], "properties": {"sample_id": {"type": "integer"}}},
+      "steps": [
+        {
+          "stepId": "submit",
+          "operationId": "requestMatchesForSample",
+          "parameters": [{"name": "sample_id", "in": "path", "value": "$inputs.sample_id"}],
+          "successCriteria": [{"condition": "$statusCode == 200"}],
+          "outputs": {"job_id": "$response.body#/data"}
+        },
+        {"stepId": "fetchResult", "workflowId": "awaitResult", "parameters": [{"name": "job_id", "value": "$steps.submit.outputs.job_id"}], "outputs": {"result": "$outputs.result"}}
+      ],
+      "outputs": {"result": "$steps.fetchResult.outputs.result"}
+    },
+    {
+      "workflowId": "queryBinary",
+      "summary": "Disassemble and match an unmapped binary without storing it as a sample.",
+      "inputs": {"type": "object", "required": ["binary"], "properties": {"binary": {"type": "string", "description": "The file's bytes."}}},
+      "steps": [
+        {
+          "stepId": "submit",
+          "operationId": "requestMatchesForUnmappedBinary",
+          "requestBody": {"contentType": "application/octet-stream", "payload": "$inputs.binary"},
+          "successCriteria": [{"condition": "$statusCode == 200"}],
+          "outputs": {"job_id": "$response.body#/data"}
+        },
+        {"stepId": "fetchResult", "workflowId": "awaitResult", "parameters": [{"name": "job_id", "value": "$steps.submit.outputs.job_id"}], "outputs": {"result": "$outputs.result"}}
+      ],
+      "outputs": {"result": "$steps.fetchResult.outputs.result"}
+    },
+    {
+      "workflowId": "awaitResult",
+      "summary": "Poll a job until it has a result.",
+      "inputs": {"type": "object", "required": ["job_id"], "properties": {"job_id": {"type": "string"}}},
+      "steps": [
+        {
+          "stepId": "waitForJob",
+          "operationId": "getJobData",
+          "parameters": [{"name": "job_id", "in": "path", "value": "$inputs.job_id"}],
+          "successCriteria": [{"condition": "$statusCode == 200 && $response.body#/data/result != null"}],
+          "onFailure": [
+            {
+              "name": "stillRunning",
+              "type": "retry",
+              "retryAfter": 5,
+              "retryLimit": 720,
+              "criteria": [{"condition": "$statusCode == 200 && $response.body#/data/terminated == false && $response.body#/data/attempts_left > 0"}]
+            },
+            {"name": "failedOrGone", "type": "end"}
+          ]
+        },
+        {
+          "stepId": "fetchResult",
+          "operationId": "getResultForJob",
+          "parameters": [{"name": "job_id", "in": "path", "value": "$inputs.job_id"}],
+          "successCriteria": [{"condition": "$statusCode == 200"}],
+          "outputs": {"result": "$response.body#/data"}
+        }
+      ],
+      "outputs": {"result": "$steps.fetchResult.outputs.result"}
+    }
+  ]
+}
