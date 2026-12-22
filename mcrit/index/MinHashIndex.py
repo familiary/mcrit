@@ -1190,6 +1190,9 @@ class MinHashIndex(QueueRemoteCaller(Worker)):
     def getMatchesForPicHash(self, pichash):
         return self.getStorage().getMatchesForPicHash(pichash)
 
+    def getPicHashCounts(self, pichashes):
+        return self.getStorage().getPicHashCounts(pichashes)
+
     def getMatchesForPicBlockHash(self, picblockhash):
         return self.getStorage().getMatchesForPicBlockHash(picblockhash)
 

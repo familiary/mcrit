@@ -7,6 +7,9 @@ from mcrit.server.utils import db_log_msg, get_username, jsonify, readMatchingPa
 
 
 class QueryResource:
+    # per request of /query/pichashes/summary, which bounds its one aggregation
+    MAX_PICHASHES = 1000
+
     def __init__(self, index: MinHashIndex):
         self.index = index
         self._query_option_best_only = False
@@ -143,6 +146,26 @@ class QueryResource:
         }
         resp.data = jsonify({"status": "successful", "data": summary})
         db_log_msg(self.index, req, "QueryResource.on_get_query_pichash_summary - success.")
+
+    @timing
+    def on_post_query_pichashes_summary(self, req, resp):
+        """Counts of families and samples for each of the comma separated pichashes (16 hex digits each) in the request body, keyed by the pichash as 16 lowercase hex digits and counted as by ``/query/pichash/{pichash}/summary``; an unknown pichash counts 0. Malformed bodies and more than MAX_PICHASHES (1000) pichashes answer 400."""
+        post_body = req.bounded_stream.read().strip()
+        message = None
+        # counted as sent, before the body is split, so that a long one is not parsed first
+        if post_body.count(b",") >= self.MAX_PICHASHES:
+            message = f"At most {self.MAX_PICHASHES} pichashes per request."
+        elif not re.fullmatch(rb"[a-fA-F0-9]{16}(?:\s*,\s*[a-fA-F0-9]{16})*", post_body):
+            message = "The body has to be a comma separated list of PicHashes of 16 hex digits each."
+        if message is not None:
+            resp.data = jsonify({"status": "failed", "data": {"message": message}})
+            resp.status = falcon.HTTP_400
+            db_log_msg(self.index, req, f"QueryResource.on_post_query_pichashes_summary - failed - {message}")
+            return
+        counts = self.index.getPicHashCounts([int(pichash, 16) for pichash in post_body.split(b",")])
+        # hex keys: a 64 bit number as a JSON key or value loses precision in JavaScript
+        resp.data = jsonify({"status": "successful", "data": {f"{pichash:016x}": count for pichash, count in counts.items()}})
+        db_log_msg(self.index, req, "QueryResource.on_post_query_pichashes_summary - success.")
 
     @timing
     def on_get_query_picblockhash(self, req, resp, picblockhash):

@@ -920,6 +920,20 @@ class StorageInterface:
         """
         raise NotImplementedError
 
+    def getPicHashCounts(self, pichashes: List[int]) -> Dict[int, Dict[str, int]]:
+        """Count the distinct families and samples holding each of the given PicHashes, in one lookup.
+
+        The counts are those of getMatchesForPicHash, taken in bulk: MINHASH_PICHASH_MAX_MATCHES does
+        not apply, and a PicHash no function holds (including 0, "no PicHash") counts 0.
+
+        Args:
+            pichashes: the pichashes to count
+
+        Returns:
+            a dict mapping every given pichash to {"families": int, "samples": int}
+        """
+        raise NotImplementedError
+
     def getMatchesForPicHashes(self, pichashes: List[int]) -> Dict[int, Set[Tuple[int, int, int]]]:
         """Get the (family_id, sample_id, function_id) tuples of the functions holding each of the given PicHashes, in one lookup.
 

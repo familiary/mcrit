@@ -15,6 +15,15 @@ reasoning is still at hand, rather than reconstructing it from the commit log at
 
 ## [Unreleased]
 
+### Added
+
+- **Family and sample counts for many pichashes in one call (mcritweb#450).**
+  `POST /query/pichashes/summary` and `McritClient.getPicHashCounts` answer, for up to 1000 pichashes
+  per request, how many families and samples hold each, counted as `/query/pichash/{pichash}/summary`
+  does; an unknown pichash counts 0. The sample asking is counted too, and query samples are not. The
+  cost grows with the number of functions holding the hashes, not only with the number of hashes, as
+  `MINHASH_PICHASH_MAX_MATCHES` does not apply.
+
 ### Fixed
 
 - **Minhashes and pichashes are stale by their own architecture's escaping (#345).** smda declares
