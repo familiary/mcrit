@@ -27,6 +27,10 @@ reasoning is still at hand, rather than reconstructing it from the commit log at
   `/status` shows as `minhash_compatibility_by_architecture`. A value MCRIT does not know holds
   every architecture to it, as before. A test checks that the running smda still escapes those
   architectures as their 4.4.5 fingerprints say.
+- **"Unique only" and the Uniq flag count all matches, not the ones other filters left (#354).** A
+  function shared by several families passed as unique once a filter hid the others, e.g. their PIC
+  matches. Filtered lists get shorter, also for existing reports; stored results are unchanged.
+  `num_families_matched` still counts the matches shown.
 
 ## [1.18.0] - 2026-12-16
 

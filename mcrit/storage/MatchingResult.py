@@ -187,6 +187,14 @@ class MatchingResult:
             return 0
         return self.function_id_to_family_ids_matched[function_id]
 
+    def isFamilyUnique(self, function_id):
+        """whether all matches the report holds for this function are with a single family.
+
+        Asked of the unfiltered matches, as getUniqueFamilyMatchInfoForSample does: a filter hides
+        matches, but a function that also occurs in a hidden family is no less shared for it.
+        """
+        return len(self.function_id_to_family_ids_matched.get(function_id, ())) == 1
+
     def filterByFamilyName(self, filter_term):
         """reduce families and samples to those where family_name is part of the family_name"""
         filtered_sample_matches = []
@@ -233,14 +241,8 @@ class MatchingResult:
         self.filtered_sample_matches = filtered_sample_matches
 
     def filterToUniqueFunctionMatchesOnly(self):
-        """reduce function matches to those with unique matches (with respect to the family) only"""
-        aggregated = self.getAggregatedFunctionMatches()
-        filtered_function_matches = []
-        unique_info_by_function_id = {entry["function_id"]: entry["num_families_matched"] == 1 for entry in aggregated}
-        for function_match in self.filtered_function_matches:
-            if unique_info_by_function_id[function_match.function_id]:
-                filtered_function_matches.append(function_match)
-        self.filtered_function_matches = filtered_function_matches
+        """reduce function matches to those of functions that matched a single family, whatever other filters hide"""
+        self.filtered_function_matches = [function_match for function_match in self.filtered_function_matches if self.isFamilyUnique(function_match.function_id)]
 
     def filterToFunctionOffset(self, offset):
         """reduce function matches to those that match a specific offset"""
@@ -443,6 +445,7 @@ class MatchingResult:
                     "minhash_matches": 0,
                     "pichash_matches": 0,
                     "library_matches": 0,
+                    "is_family_unique": self.isFamilyUnique(function_match.function_id),
                 }
             by_function_id[function_match.function_id]["num_bytes"] = function_match.num_bytes
             by_function_id[function_match.function_id]["offset"] = function_match.offset
@@ -457,7 +460,6 @@ class MatchingResult:
             by_function_id[function_match.function_id]["minhash_matches"] += 1 if function_match.match_is_minhash else 0
             by_function_id[function_match.function_id]["pichash_matches"] += 1 if function_match.match_is_pichash else 0
             by_function_id[function_match.function_id]["library_matches"] += 1 if function_match.match_is_library else 0
-            by_function_id[function_match.function_id]["is_family_unique"] = True if len(by_function_id[function_match.function_id]["family_ids_matched"]) == 1 else False
         aggregated_matched = [v for k, v in sorted(by_function_id.items())]
         if start is not None:
             aggregated_matched = aggregated_matched[start:]
