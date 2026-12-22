@@ -103,6 +103,11 @@ $ mcrit client submit sample_unpacked -f some_family
 
 A more extensive documentation of the MCRIT CLI is available [here](docs/mcrit-cli.md)
 
+### MCRIT MCP Server
+
+LLM agents can query MCRIT over the Model Context Protocol: `pip install "mcrit[mcp]"`, then `mcrit mcp`
+(stdio, or `--http`). The first set of tools is read-only. See [docs/mcp.md](docs/mcp.md).
+
 ### MCRIT IDA Plugin
 
 An IDA plugin is also currently under development.

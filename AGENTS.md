@@ -17,6 +17,7 @@ For the full methodology (PicHash/MinHash, LSH banding, case studies) see [`READ
   - `mcrit/config/` — `McritConfig` and the per-area config dataclasses.
   - `mcrit/client/` — `McritClient` (Python API) and `McritConsole` (the `mcrit client` CLI).
   - `mcrit/libs/` — helpers (parallel processing, graph, hashing).
+  - `mcrit/mcp/` — the optional MCP server (`mcrit mcp`, extra `mcrit[mcp]`); the only code that may import `mcp` or `pydantic`. See `docs/mcp.md`.
   - `Worker.py`, `__main__.py` — worker process and CLI entry point.
 - `tests/` — pytest suite (unit + integration).
 - `docs/` — CLI docs, migration guides.
