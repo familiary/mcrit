@@ -59,7 +59,6 @@ KERNEL_OFFSET = 0xFFFFFFFF80001000
 
 class SearchInputErrorsMixin(unittest.TestCase):
     __test__ = False
-    RANGE_ABOVE_2_63_STATUS = falcon.HTTP_200
 
     def _config(self):
         raise NotImplementedError
@@ -128,16 +127,18 @@ class SearchInputErrorsMixin(unittest.TestCase):
                     response = self.client.simulate_get(f"/search/{kind}", params={"query": "", "sort_by": sort_by, "cursor": cursor.toStr()})
                     self.assertEqual(falcon.HTTP_400, response.status)
 
-    def test_offset_ranges_above_2_63_are_refused_on_mongodb_only(self):
-        """MongoDB keeps such an offset as a negative number, which a range over it can't reach."""
+    def test_offset_ranges_above_2_63_are_answered(self):
+        """MongoDB keeps such an offset as a negative number, and refused a range bound up there (#361)."""
+        function_ids = sorted(entry.function_id for entry in self.storage.getFunctionsBySampleId(0))
+        self._move_function(self.storage, function_ids[-1], KERNEL_OFFSET)
         response = self.client.simulate_get("/search/functions", params={"query": f"offset:>={KERNEL_OFFSET:#x}"})
-        self.assertEqual(self.RANGE_ABOVE_2_63_STATUS, response.status)
+        self.assertEqual(falcon.HTTP_200, response.status)
+        self.assertEqual([str(function_ids[-1])], list(response.json["data"]["search_results"]))
         self.assertEqual(falcon.HTTP_200, self.client.simulate_get("/search/functions", params={"query": "offset:>=0x1000"}).status)
 
 
 class SearchInputErrorsMemoryTest(SearchInputErrorsMixin):
     __test__ = True
-    RANGE_ABOVE_2_63_STATUS = falcon.HTTP_200
 
     def _config(self):
         return config
@@ -149,7 +150,6 @@ class SearchInputErrorsMemoryTest(SearchInputErrorsMixin):
 @pytest.mark.mongo
 class SearchInputErrorsMongoTest(SearchInputErrorsMixin):
     __test__ = True
-    RANGE_ABOVE_2_63_STATUS = falcon.HTTP_400
     DB_NAME = "test_search_input_errors"
 
     def _config(self):

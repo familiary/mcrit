@@ -31,6 +31,12 @@ reasoning is still at hand, rather than reconstructing it from the commit log at
   `sha256_verified` find samples, and `is_library` finds families (#357).** The text of the query was
   compared with a number or a boolean, so they matched nothing. A value such a field cannot hold is
   now answered with a 400.
+- **Kernel addresses sort last and are in reach of range searches on MongoDB (#361).** An `offset`
+  or `base_addr` of 2**63 and above is stored as a negative number, so a list sorted by either one
+  put kernel space first, `offset:>4096` left it out and a bound up there was refused with a 400.
+  Sorting, ranges and paging now count addresses from 0 to 2**64 - 1, as the in-memory storage
+  does. Nothing stored changes and the existing indexes still serve the searches: a sort by an
+  address reads the lower half of the address space and then the upper one, each in index order.
 
 ## [1.18.0] - 2026-12-16
 
