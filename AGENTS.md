@@ -53,19 +53,23 @@ ruff check .
 Unit tests (no database required):
 
 ```bash
-python -m pytest -m "not mongo and not sleep"
+python -m pytest -n auto --dist loadfile -m "not mongo and not sleep"
 ```
 
 Full/integration tests (requires a running MongoDB at `127.0.0.1:27017`):
 
 ```bash
-python -m pytest
+python -m pytest -n auto --dist loadfile
 ```
 
-If that MongoDB runs in a container, raise its open-file limit:
+`-n auto` uses every core. `--dist loadfile` keeps a file's tests on one worker, because they share a
+database; so give a new test file a database name no other file uses.
+
+If that MongoDB runs in a container, raise its open-file limit and keep its data in memory, which is
+much faster:
 
 ```bash
-docker run -d --rm --name mcrit-mongo --ulimit nofile=200000:200000 -p 27017:27017 mongo:5.0
+docker run -d --rm --name mcrit-mongo --ulimit nofile=200000:200000 --tmpfs /data/db -p 27017:27017 mongo:5.0
 ```
 
 Pick 5.0 or 7.0 rather than 8.0 for a local container: mongod 8.0 refuses to start on Linux kernels
@@ -123,6 +127,7 @@ mcrit client submit <file> -f <family_name>
 - **Never** run `git commit`, `git push`, or open a PR unless explicitly instructed.
 - **Do not** change MinHash/PicHash/shingler configuration or version numbers without explicit instruction — such changes require a full re-index of the database.
 - Integration tests require a running MongoDB (`mongo:8.0` in CI); the unit suite runs without one.
+- The test jobs in CI have a time budget, their `timeout-minutes`, and print their 20 slowest tests. Test on the in-memory storage unless MongoDB itself is what can go wrong: a MongoDB test builds the storage's hundred or so indexes first, which takes about a second. When a job runs into its limit, make the slowest tests faster; do not raise the limit.
 - Always run `ruff format`/`ruff check`, `ty check`, and the unit test suite before considering work complete.
 
 ## Related repositories (reference only)

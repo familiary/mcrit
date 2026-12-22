@@ -56,6 +56,8 @@ dev = [
     "pre-commit",
     "pytest",
     "pytest-cov",
+    "pytest-split",
+    "pytest-xdist",
     "ruff",
     "twine",
     # ty is pinned: it gates CI and is pre-1.0, so a new release can add diagnostics and redden an
