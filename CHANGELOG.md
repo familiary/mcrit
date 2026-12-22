@@ -15,6 +15,20 @@ reasoning is still at hand, rather than reconstructing it from the commit log at
 
 ## [Unreleased]
 
+## [1.18.1] - 2026-12-22
+
+**Patch release: one fix, for installations that run smda 5.0.2 or newer.** MCRIT requires
+`smda>=4.2.13` without an upper bound, so a fresh install or upgrade of 1.18.0 picks up the newest
+smda, and from 5.0.2 on every sample hashed by an older smda counted as stale (#345). Nothing is
+stored differently: no migration, and going back to 1.18.0 is a plain downgrade.
+
+- **Upgrading:** none needed. Under smda 4.x nothing changes. Under smda 5.0.2 or newer `/status`
+  counts only the ARM samples as stale, and those do need the repair. A corpus already repaired
+  under 1.18.0 and a newer smda lost nothing: the escaper fingerprints of Intel, AArch64, CIL and
+  Dalvik are the same from smda 4.11.0 through 7.0.0, which all declare 5.0.2, and so are the
+  minhashes and pichashes of the repository's fixtures. docker-mcrit pins smda 4.11.0 in its images
+  until it moves to this release.
+
 ### Fixed
 
 - **Minhashes and pichashes are stale by their own architecture's escaping (#345).** smda declares
@@ -2367,7 +2381,8 @@ date, the version, and what changed.
  * 2022-01-19  v0.8.0: Migrated the client and the examples into the primary MCRIT repository.
  * 2021-12-16  v0.7.0: Initial private release.
 
-[Unreleased]: https://github.com/familiary/mcrit/compare/v1.18.0...HEAD
+[Unreleased]: https://github.com/familiary/mcrit/compare/v1.18.1...HEAD
+[1.18.1]: https://github.com/familiary/mcrit/compare/v1.18.0...v1.18.1
 [1.18.0]: https://github.com/familiary/mcrit/compare/v1.17.0...v1.18.0
 [1.17.0]: https://github.com/familiary/mcrit/compare/v1.16.0...v1.17.0
 [1.16.0]: https://github.com/familiary/mcrit/compare/v1.15.0...v1.16.0
