@@ -4,6 +4,7 @@ import falcon
 
 from mcrit.index.MinHashIndex import MinHashIndex
 from mcrit.server.utils import db_log_msg, get_username, jsonify, timing
+from mcrit.storage.FunctionLabelEntry import FunctionLabelEntry
 
 
 class FunctionResource:
@@ -43,7 +44,7 @@ class FunctionResource:
 
     @timing
     def on_put(self, req, resp, function_id=None):
-        """Rename a function; JSON body with ``function_name`` (up to 256 printable chars). The name is recorded as a label by the requesting user. Answers 200 on success (the rename is synchronous, not a job), 400 for a malformed body, 404 for an unknown id."""
+        """Rename a function; JSON body with ``function_name`` (up to 256 printable chars). The name is recorded as a label by the requesting user, with where it came from: ``label_source`` is ``{"type": "match", "function_id": ..., "score": ...}`` (optionally ``is_pichash``) for a name taken from a matched function, as ``/samples/{sample_id}/label_suggestions`` hands it out, and ``{"type": "manual"}`` when left out. Answers 200 on success (the rename is synchronous, not a job), 400 for a malformed body, 404 for an unknown id."""
         resp.status = falcon.HTTP_400
         if not req.content_length or not isinstance(req.media, dict):
             resp.data = jsonify({"status": "failed", "data": {"message": "PUT request without body can't be processed."}})
@@ -58,12 +59,27 @@ class FunctionResource:
             resp.data = jsonify({"status": "failed", "data": {"message": "function_name may be 0-256 printable ASCII characters."}})
             db_log_msg(self.index, req, "FunctionResource.on_put - failed - invalid function name.")
             return
+        function_name = information_update["function_name"].strip()
+        label_source = {"type": FunctionLabelEntry.SOURCE_MANUAL}
+        if "label_source" in information_update:
+            try:
+                label_source = FunctionLabelEntry.normalizeSource(information_update["label_source"])
+                if not function_name:
+                    raise ValueError("an empty function_name clears the name and records no label, so it takes no label_source")
+            except ValueError as error:
+                resp.data = jsonify({"status": "failed", "data": {"message": f"Invalid label_source: {error}."}})
+                db_log_msg(self.index, req, "FunctionResource.on_put - failed - invalid label source.")
+                return
         if function_id is None or function_id < 0 or not self.index.isFunctionId(function_id):
             resp.data = jsonify({"status": "failed", "data": {"message": "We don't have a function with that id."}})
             resp.status = falcon.HTTP_404
             db_log_msg(self.index, req, f"FunctionResource.on_put - failed - {function_id} unknown.")
             return
-        successful = self.index.modifyFunction(function_id, {"function_name": information_update["function_name"].strip()}, username=get_username(req))
+        if label_source["type"] == FunctionLabelEntry.SOURCE_MATCH and (label_source["function_id"] == function_id or not self.index.isFunctionId(label_source["function_id"])):
+            resp.data = jsonify({"status": "failed", "data": {"message": "Invalid label_source: its function_id names no other function we have."}})
+            db_log_msg(self.index, req, f"FunctionResource.on_put - failed - label source function unknown for {function_id}.")
+            return
+        successful = self.index.modifyFunction(function_id, {"function_name": function_name, "label_source": label_source}, username=get_username(req))
         if successful:
             resp.data = jsonify({"status": "successful", "data": {"message": "Function modified."}})
             resp.status = falcon.HTTP_200

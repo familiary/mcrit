@@ -1398,7 +1398,8 @@ class MongoDbStorage(StorageInterface):
                 # so two concurrent identical requests cannot both push the label
                 label_username = username or "anonymous"
                 not_yet_labelled = {"function_id": function_id, "function_labels": {"$not": {"$elemMatch": {"username": label_username, "function_label": function_name}}}}
-                self._getDb().functions.update_one(not_yet_labelled, {"$push": {"function_labels": FunctionLabelEntry(function_name, label_username).toDict()}})
+                new_label = FunctionLabelEntry(function_name, label_username, source=update_information.get("label_source"))
+                self._getDb().functions.update_one(not_yet_labelled, {"$push": {"function_labels": new_label.toDict()}})
         return True
 
     def modifyFamily(self, family_id: int, update_information: dict) -> bool:
@@ -3906,6 +3907,31 @@ class MongoDbStorage(StorageInterface):
                 function_entry = FunctionEntry.fromDict(function_document)
                 function_entries[function_entry.function_id] = function_entry
         return function_entries
+
+    # ids per $in of getFunctionNamingByIds: keeps each query document far below the 16 MiB BSON limit
+    FUNCTION_NAMING_BATCH_SIZE = 10000
+
+    def getFunctionNamingByIds(self, function_ids: Iterable[int], named_only: bool = False) -> Dict[int, Dict[str, Any]]:
+        naming = {}
+        ids = sorted({function_id for function_id in function_ids if function_id >= 0})
+        projection = {"_id": 0, "function_id": 1, "sample_id": 1, "family_id": 1, "function_name": 1, "function_labels": 1}
+        for start in range(0, len(ids), self.FUNCTION_NAMING_BATCH_SIZE):
+            query: Dict[str, Any] = {"function_id": {"$in": ids[start : start + self.FUNCTION_NAMING_BATCH_SIZE]}}
+            if named_only:
+                # only spares the transfer of functions that cannot have a name; currentLabel decides below
+                query["$or"] = [{"function_labels.0": {"$exists": True}}, {"function_name": {"$nin": ["", None]}}]
+            for function_document in self._getDb().functions.find(query, projection):
+                function_labels = [FunctionLabelEntry.fromDict(label) for label in function_document.get("function_labels") or []]
+                if named_only and FunctionLabelEntry.currentLabel(function_document.get("function_name"), function_labels) is None:
+                    continue
+                naming[function_document["function_id"]] = {
+                    "function_id": function_document["function_id"],
+                    "sample_id": function_document["sample_id"],
+                    "family_id": function_document["family_id"],
+                    "function_name": function_document.get("function_name"),
+                    "function_labels": function_labels,
+                }
+        return naming
 
     def getFunctionById(self, function_id: int, with_xcfg=False) -> Optional["FunctionEntry"]:
         field_selection = {"_id": 0}

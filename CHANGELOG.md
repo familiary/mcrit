@@ -15,6 +15,37 @@ reasoning is still at hand, rather than reconstructing it from the commit log at
 
 ## [Unreleased]
 
+### Added
+
+- **Name suggestions for a sample from its labelled matches (#337).** After a match, the names of
+  the functions a sample resembles stayed in the report, to be copied over one function at a time.
+  `GET /samples/{sample_id}/label_suggestions` (`McritClient.getLabelSuggestions`) now proposes a
+  name for each unnamed function from its best named match, with the score, whether the match was
+  exact (PicHash) or MinHash, and the function, sample and family the name comes from. Nothing is
+  matched for it: the sample's newest finished match against the corpus is read, or the job `job_id`
+  names, and `match_status` says `missing` or `pending` when there is none yet. `min_score` leaves
+  out weaker matches. An exact match goes before a fuzzy one, then the higher score; equally good
+  matches that disagree are settled by the name most of them carry, then by the name that sorts
+  first, and the other names are listed as `alternatives`, so the same report and labels always give
+  the same answer. A function counts as unnamed when neither its name nor any of its labels is a
+  real one; generated `sub_...` names, which an import files as labels, never count, and a name a
+  rename would refuse (non-ASCII, over 256 characters) is not suggested. Names are read when the
+  suggestions are asked for, not when the match ran: a name given since the match is suggested as it
+  reads now and marked `source_label_changed`, and each suggestion carries who set the source name
+  and when, so a reviewer comparing two answers sees a change in between. The functions involved are
+  read in two lookups (batches of 10,000 ids on MongoDB) however many functions the sample has. Not
+  covered: a matched function whose name was cleared again is still suggested by its last label,
+  since clearing leaves no record.
+- **A label says where it came from (#337).** `PUT /functions/{function_id}` takes `label_source`:
+  `{"type": "match", "function_id": ..., "score": ...}` (optionally `is_pichash`) for a name taken
+  from a matched function, as every suggestion carries it ready to send, and records
+  `{"type": "manual"}` when left out; `McritClient.modifyFunction` passes it on and now sends JSON.
+  The source is stored on the label as `source` and only when known: labels stored or exported
+  before, and those a report or an import creates, have no such key and read as before. On import
+  a match source keeps its score and loses its `function_id`, which is another instance's id. If
+  the same user has given a function the same name before, no second label is added, so that
+  earlier label keeps the source it had.
+
 ### Fixed
 
 - **Minhashes and pichashes are stale by their own architecture's escaping (#345).** smda declares

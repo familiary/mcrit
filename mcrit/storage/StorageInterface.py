@@ -397,8 +397,10 @@ class StorageInterface:
 
         Args:
             function_id: the id of the function to modify; query functions (negative ids) cannot be modified
-            update_information: a dictionary with update information for fields (function_name)
-            username: who submits the change; a new function_name is also recorded as a FunctionLabelEntry by this user
+            update_information: a dictionary with update information for fields (function_name), and optionally
+                label_source, where the name came from as FunctionLabelEntry.normalizeSource answers it (#337)
+            username: who submits the change; a new function_name is also recorded as a FunctionLabelEntry by this user,
+                with the label_source given
 
         Returns:
             True if function_id was contained in the storage and updated successfully, False otherwise
@@ -570,6 +572,20 @@ class StorageInterface:
 
     def getFunctionsByIds(self, function_ids: List[int]) -> Dict[int, "FunctionEntry"]:
         """Given function_ids, return the FunctionEntries (without xcfg) of those that exist, keyed by id, in one lookup."""
+        raise NotImplementedError
+
+    def getFunctionNamingByIds(self, function_ids: Iterable[int], named_only: bool = False) -> Dict[int, Dict[str, Any]]:
+        """What the functions with the given ids are called, for those that exist, keyed by id (#337).
+
+        Each is {"function_id", "sample_id", "family_id", "function_name", "function_labels"}, the
+        labels as FunctionLabelEntry in stored order: enough to name a function and to say where it
+        lives, without the rest of its entry. A fixed number of lookups however many ids are given,
+        never one per function. Query functions (negative ids) have no labels and are left out.
+
+        Args:
+            function_ids: the ids to look up
+            named_only: leave out the functions FunctionLabelEntry.currentLabel has no name for
+        """
         raise NotImplementedError
 
     def getFunctionById(self, function_id: int, with_xcfg=False) -> Optional["FunctionEntry"]:

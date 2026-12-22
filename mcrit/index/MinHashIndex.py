@@ -14,6 +14,7 @@ from mcrit.config.McritConfig import McritConfig
 from mcrit.config.MinHashConfig import MinHashConfig
 from mcrit.config.ShinglerConfig import ShinglerConfig
 from mcrit.config.StorageConfig import StorageConfig
+from mcrit.index.LabelSuggestions import LABEL_TIMESTAMP_FORMAT, foreignFunctionIds, suggestLabels, unnamedFunctionIds
 from mcrit.index.MatchingParameters import applyMatchingPreset, resolveMatchingParams
 from mcrit.index.SearchCursor import FullSearchCursor, MinimalSearchCursor, sortSpec
 from mcrit.index.SearchQueryParser import SearchQueryParser
@@ -26,6 +27,7 @@ from mcrit.queue.QueueFactory import QueueFactory
 from mcrit.queue.QueueRemoteCalls import JobNotFoundError, JobNotRerunnableError, QueueRemoteCaller, resubmit_payload
 from mcrit.storage.FamilyEntry import FamilyEntry
 from mcrit.storage.FunctionEntry import FunctionEntry
+from mcrit.storage.FunctionLabelEntry import FunctionLabelEntry
 from mcrit.storage.MatchedFunctionEntry import MatchedFunctionEntry
 from mcrit.storage.SampleEntry import TIMESTAMP_FORMAT, SampleEntry
 from mcrit.storage.StorageFactory import StorageFactory
@@ -467,6 +469,8 @@ class MinHashIndex(QueueRemoteCaller(Worker)):
             for label in function_entry.function_labels:
                 if _holdsUnstorable(label.function_label) or _holdsUnstorable(label.username):
                     raise ImportRejected(f"sample {sample_sha256} holds a function label with a number beyond 64 bit or a key with a NUL")
+                # rebuilt from the fields a source has, so nothing else in it is stored
+                label.source = FunctionLabelEntry.importedSource(label.source)
             if function_entry.minhash and len(function_entry.minhash) != signature_bytes:
                 function_entry.minhash = b""
                 function_entry.minhash_shingle_composition = {}
@@ -1062,6 +1066,93 @@ class MinHashIndex(QueueRemoteCaller(Worker)):
     def _rerun(self, job, username, params=None, await_jobs=None) -> str:
         results_version = getattr(Worker, job.method).results_version
         return resubmit_payload(self, job.payload, results_version=results_version, params=params, await_jobs=await_jobs, username=username)
+
+    #### LABEL SUGGESTIONS ####
+    # the jobs whose result lists, per function of their first argument, the functions it matched
+    LABEL_SUGGESTION_METHODS = ("getMatchesForSample", "getMatchesForSampleVs", "getMatchesForSampleVsGroup")
+    # how many of a sample's finished matching jobs are tried for one whose result is still stored
+    LABEL_SUGGESTION_JOBS_TRIED = 5
+
+    def _findMatchReportForSuggestions(self, sample_id, job_id=None):
+        """The job and its match report to suggest names from, (None, None) when the sample has none.
+
+        Without a job_id the newest finished match of the sample against the corpus whose result is
+        still stored. A job_id names the job instead: JobNotFoundError for an unknown one,
+        ValueError for one that is not a finished match of this sample with a stored result.
+        """
+        if job_id is not None:
+            job = self.queue.get_job(job_id)
+            if job is None:
+                raise JobNotFoundError(f"There is no job with id {job_id}.")
+            if job.method not in self.LABEL_SUGGESTION_METHODS:
+                raise ValueError(f"Job {job_id} is a {job.method} job, not a match of a sample.")
+            if json.loads(job.payload["params"]).get("0") != sample_id:
+                raise ValueError(f"Job {job_id} did not match sample {sample_id}.")
+            state = self.queue._identifyJobState(job._data)
+            if state != "finished":
+                raise ValueError(f"Job {job_id} is {state.replace('_', ' ')}, names are suggested from a finished match.")
+            candidates = [job]
+        else:
+            candidates = self.queue.get_jobs(0, self.LABEL_SUGGESTION_JOBS_TRIED, method="getMatchesForSample", state="finished", sample_ids=[sample_id])
+        for job in candidates:
+            report = self.getResult(job.result) if job.result is not None else None
+            if isinstance(report, dict) and isinstance(report.get("matches"), dict) and isinstance(report["matches"].get("functions"), list):
+                return job, report
+        if job_id is not None:
+            raise ValueError(f"The result of job {job_id} is no longer stored.")
+        return None, None
+
+    def getLabelSuggestions(self, sample_id: int, min_score: float = 0, job_id: Optional[str] = None) -> Dict:
+        """Names for the unnamed functions of a sample, from the named functions a finished match found (#337).
+
+        Nothing is matched here: the suggestions are read off the result of a matching job that ran
+        already, the newest of the sample against the corpus or the one job_id names, and off the
+        names the matched functions carry now. match_status says what was found: "finished" with
+        the job and its suggestions, "pending" when the only matches of the sample are queued or
+        running (pending_job_id), "missing" when there is none. See suggestLabels for how a name is
+        chosen. Raises JobNotFoundError and ValueError for a job_id that cannot be used.
+        """
+        job, report = self._findMatchReportForSuggestions(sample_id, job_id)
+        if job is None or report is None:
+            pending = None
+            for state in ("in_progress", "queued"):
+                pending = pending or next(iter(self.queue.get_jobs(0, 1, method="getMatchesForSample", state=state, sample_ids=[sample_id])), None)
+            return {
+                "sample_id": sample_id,
+                "match_status": "pending" if pending is not None else "missing",
+                "job_id": None,
+                "pending_job_id": str(pending.job_id) if pending is not None else None,
+                "message": "A match of this sample has not finished yet."
+                if pending is not None
+                else "This sample has no finished match to suggest names from, request one with /matches/sample/{sample_id}.",
+                "suggestions": [],
+            }
+        # a job's times are the local clock's, a label's are UTC
+        finished_at = job.finished_at
+        matched_at = finished_at.astimezone(UTC).replace(tzinfo=None) if isinstance(finished_at, datetime) else None
+        function_matches = report["matches"]["functions"]
+        storage = self.getStorage()
+        own_naming = storage.getFunctionNamingByIds([function_match["fid"] for function_match in function_matches])
+        # a function that was moved to another sample or deleted since is not this sample's to name
+        own_naming = {function_id: naming for function_id, naming in own_naming.items() if naming["sample_id"] == sample_id}
+        foreign_ids = foreignFunctionIds(function_matches, unnamedFunctionIds(own_naming), sample_id, min_score)
+        foreign_naming = storage.getFunctionNamingByIds(foreign_ids, named_only=True)
+        suggestions = suggestLabels(function_matches, own_naming, foreign_naming, sample_id, min_score=min_score, matched_at=matched_at)
+        families = storage.getFamilyEntriesByIds(sorted({suggestion["source"]["family_id"] for suggestion in suggestions}))
+        for suggestion in suggestions:
+            family_entry = families.get(suggestion["source"]["family_id"])
+            suggestion["source"]["family"] = family_entry.family_name if family_entry is not None else None
+        return {
+            "sample_id": sample_id,
+            "match_status": "finished",
+            "job_id": str(job.job_id),
+            "pending_job_id": None,
+            "matched_at": matched_at.strftime(LABEL_TIMESTAMP_FORMAT) if matched_at is not None else None,
+            "min_score": min_score,
+            "num_functions": len(own_naming),
+            "num_unnamed_functions": len(unnamedFunctionIds(own_naming)),
+            "suggestions": suggestions,
+        }
 
     #### SIMPLE LOOKUPS ####
     def getFamily(self, family_id):
