@@ -111,6 +111,12 @@ def runClient():
     console_client.run()
 
 
+def runMcp():
+    from mcrit.mcp.cli import main as mcp_main
+
+    sys.exit(mcp_main(sys.argv[2:]))
+
+
 def main():
     # do not use argparse for processing here to allow using argparse help for the more intricate things in McritConsole
     if len(sys.argv) >= 2:
@@ -142,10 +148,12 @@ def main():
                 print("Was not able to recognize a job_id (24char hex string), did you pass it using --job_id?")
         elif sys.argv[1] == "client":
             runClient()
+        elif sys.argv[1] == "mcp":
+            runMcp()
         else:
-            print("Unrecognized command, please use {{server, worker, spawningworker, client}}")
+            print("Unrecognized command, please use {{server, worker, spawningworker, client, mcp}}")
     else:
-        print(f"Usage: {sys.argv[0]} {{server, worker, spawningworker, client}}")
+        print(f"Usage: {sys.argv[0]} {{server, worker, spawningworker, client, mcp}}")
         print("Optionally use --profiling for {server, worker, spawningworker}")
         sys.exit()
 

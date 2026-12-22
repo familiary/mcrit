@@ -15,6 +15,26 @@ reasoning is still at hand, rather than reconstructing it from the commit log at
 
 ## [Unreleased]
 
+### Added
+
+- **`mcrit mcp`, an optional MCP server so LLM agents can query MCRIT.** Installed with
+  `pip install "mcrit[mcp]"` (the official `mcp` SDK, 2.3 or newer); the core install is unchanged
+  and `mcrit mcp` without the extra says what to install. It wraps `McritClient` and reads server
+  and token from `MCRIT_CLI_SERVER` and `MCRIT_CLI_APITOKEN`, like `mcrit client`. The first set of
+  tools is read-only: `get_status`, `search`, `get_family`, `get_sample`, `get_function`,
+  `find_similar_functions`, `get_sample_matches`, `get_job` and `get_job_result`, each with an
+  `outputSchema`, structured content and `readOnlyHint`. Lists are cut to a limit (10, at most 50)
+  and say `truncated` next to the total; a matching report is summarised to its top families and
+  samples. No tool starts a job: `get_sample_matches` reads the newest finished matching job of a
+  sample and answers an error when there is none, so matching still has to be started in MCRIT.
+  Names, labels, filenames and family names are returned only as field values, on one line, without
+  control characters and cut to 200 characters, because an agent reads what malware authors wrote;
+  that lowers the risk of prompt injection and does not remove it. `find_similar_functions` cannot
+  match a function without a minhash. Transports are stdio and, with `--http`, streamable HTTP:
+  bound to 127.0.0.1, bearer token required (the same token, there is no open mode), `Host` and
+  `Origin` checked against DNS rebinding, and a non-loopback `--host` only with `--allowed-host`.
+  One process serves one token; TLS is left to a reverse proxy. Described in `docs/mcp.md` (#336).
+
 ### Fixed
 
 - **Minhashes and pichashes are stale by their own architecture's escaping (#345).** smda declares

@@ -65,6 +65,12 @@ dev = [
     # bump in its own change once the tree is clean under the new version, and never merge a red
     # one - during a deep PR queue it reddens every open branch for reasons unrelated to them.
     "ty==0.0.112",
+    # the optional MCP server (the mcp extra below): CI type-checks and tests it
+    "mcp>=2.3,<3",
+]
+# `mcrit mcp`, an MCP server for LLM agents (#336). Optional: the core install does not grow by it.
+mcp = [
+    "mcp>=2.3,<3",
 ]
 
 [project.urls]
