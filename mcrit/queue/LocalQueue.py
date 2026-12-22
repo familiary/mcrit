@@ -22,7 +22,9 @@ class Job:
     def __init__(self, data, queue):
         self._data = data
         self._queue = queue
-        # All currently known remote jobs as implemented in the Worker, redundantly organized by various aspects
+        # All currently known remote jobs as implemented in the Worker, redundantly organized by various aspects.
+        # getMatchesForSampleVsGroup is not in "matching" and "all": MCRITweb appends it to both itself and
+        # sums the jobs over "matching", so it would count them twice. is_matching_job knows it regardless.
         self.method_types = {
             "matching": [
                 "getMatchesForSample",
@@ -51,6 +53,7 @@ class Job:
             ],
             "sample_id": [
                 "getMatchesForSampleVs",
+                "getMatchesForSampleVsGroup",
                 "getMatchesForSample",
                 "updateMinHashesForSample",
                 "deleteSample",
@@ -161,7 +164,7 @@ class Job:
 
     @property
     def is_matching_job(self):
-        if self.method in self.method_types["matching"]:
+        if self.method in self.method_types["matching"] or self.method == "getMatchesForSampleVsGroup":
             return True
         return False
 

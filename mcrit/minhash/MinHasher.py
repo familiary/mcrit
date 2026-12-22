@@ -130,7 +130,7 @@ class MinHasher:
         minhash_result = MinHash(minhash_bits=self._minhash_config.MINHASH_SIGNATURE_BITS)
         minhash_signature = []
         shingler_composition = Counter()
-        for hash_seed in self._minhash_config.HASH_SEEDS:
+        for hash_seed in self._minhash_seeds:
             minimum_shingles = []
             shingler_outputs = {}
             for shingler in self._shinglers:

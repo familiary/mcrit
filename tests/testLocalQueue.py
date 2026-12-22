@@ -1,6 +1,7 @@
 import unittest
 
-from mcrit.queue.LocalQueue import LocalQueue
+from mcrit.queue.JobCollection import JobCollection
+from mcrit.queue.LocalQueue import Job, LocalQueue
 from mcrit.queue.QueueRemoteCalls import BaseRemoteCallerClass, _createJobPayload, get_descriptor, rearrange_params
 
 
@@ -16,6 +17,26 @@ def _payload(method, *params, **kwparams):
     parsed_params, file_params = rearrange_params(list(params), dict(kwparams), [], [])
     descriptor = get_descriptor(method, parsed_params, {})
     return _createJobPayload(method, parsed_params, file_params, descriptor)
+
+
+def test_a_group_matching_job_belongs_to_its_sample():
+    job = Job({"_id": "0" * 24, "payload": _payload("getMatchesForSampleVsGroup", 5, [6, 7], band_matches_required=2)}, None)
+    assert job.is_matching_job
+    assert job.sample_id == 5
+    assert job.sample_ids == {5}
+    collection = JobCollection([job])
+    assert collection.getJobsForSample(5, matching_only=True) == [job]
+    assert collection.getJobsForSample(6, matching_only=True) == []
+    collection.filterToSampleIds([5])
+    assert collection.getJobs() == [job]
+
+
+def test_the_method_types_name_a_method_once_when_mcritweb_adds_the_group_job():
+    # MCRITweb appends the method to these two itself and sums the job counts over the result
+    method_types = Job({}, None).method_types
+    for group in ("matching", "all"):
+        method_types[group].append("getMatchesForSampleVsGroup")
+        assert len(method_types[group]) == len(set(method_types[group]))
 
 
 class LocalQueueSelectorTest(unittest.TestCase):

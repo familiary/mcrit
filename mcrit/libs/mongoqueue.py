@@ -368,6 +368,7 @@ class MongoQueue:
         """Clear the queue, with the results and file parameters its jobs kept in GridFS."""
         self._getCollection().drop()
         self._ensure_indices()
+        self.refreshCounters()
         # this used to drop a collection named "fs", which GridFS doesn't use, and left every result
         # and query binary behind. The GridFS of a database is shared by all its queues, so this
         # removes what no job of any of them refers to any more, rather than dropping it whole

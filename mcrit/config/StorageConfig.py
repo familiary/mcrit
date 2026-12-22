@@ -179,7 +179,7 @@ class StorageConfig(ConfigInterface):
     # change to make silently on upgrade.
     STORAGE_REBUILD_PARTITION_SIZE: int = 0
     # limit maximum export size to protect the system against running OOM, default: 1 GB
-    STORAGE_MAX_EXPORT_SIZE = 1024 * 1024 * 1024
+    STORAGE_MAX_EXPORT_SIZE: int = 1024 * 1024 * 1024
 
     def __post_init__(self):
         super().__post_init__()

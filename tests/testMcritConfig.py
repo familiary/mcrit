@@ -7,6 +7,10 @@ from unittest import mock
 
 from mcrit.__main__ import normalizeBind
 from mcrit.config.McritConfig import McritConfig
+from mcrit.config.MinHashConfig import MinHashConfig
+from mcrit.config.QueueConfig import QueueConfig
+from mcrit.config.ShinglerConfig import ShinglerConfig
+from mcrit.config.StorageConfig import StorageConfig
 from mcrit.server import application_routes
 from mcrit.server.application_routes import AuthMiddleware
 
@@ -30,6 +34,31 @@ class TestMcritConfigAuthToken(unittest.TestCase):
     def test_auth_token_defaults_to_empty(self):
         result = self._run(READ_TOKEN)
         self.assertEqual(result.stdout.decode().strip(), "")
+
+
+class TestConfigDictRoundTrip(unittest.TestCase):
+    def test_every_setting_is_exported(self):
+        # a setting without a type annotation is no dataclass field, so toDict() leaves it out
+        for config_class in (MinHashConfig, QueueConfig, ShinglerConfig, StorageConfig):
+            with self.subTest(config_class.__name__):
+                settings = {name for name in vars(config_class) if name.isupper() and not isinstance(vars(config_class)[name], property)}
+                self.assertEqual(set(), settings - set(config_class().toDict()))
+
+    def test_changed_settings_survive_export_and_load(self):
+        minhash_config = MinHashConfig()
+        minhash_config.BAND_MATCHES_REQUIRED = 3
+        self.assertEqual(3, MinHashConfig.fromDict(minhash_config.toDict()).BAND_MATCHES_REQUIRED)
+        storage_config = StorageConfig()
+        storage_config.STORAGE_MAX_EXPORT_SIZE = 1024
+        self.assertEqual(1024, StorageConfig.fromDict(storage_config.toDict()).STORAGE_MAX_EXPORT_SIZE)
+
+    def test_a_config_exported_without_these_settings_still_loads(self):
+        minhash_dict = MinHashConfig().toDict()
+        minhash_dict.pop("BAND_MATCHES_REQUIRED", None)
+        self.assertEqual(MinHashConfig(), MinHashConfig.fromDict(minhash_dict))
+        storage_dict = StorageConfig().toDict()
+        storage_dict.pop("STORAGE_MAX_EXPORT_SIZE", None)
+        self.assertEqual(StorageConfig(), StorageConfig.fromDict(storage_dict))
 
 
 class TestServerBind(unittest.TestCase):
