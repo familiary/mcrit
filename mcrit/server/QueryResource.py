@@ -3,6 +3,7 @@ import re
 import falcon
 
 from mcrit.index.MinHashIndex import MinHashIndex
+from mcrit.matchers.MatcherQueryFunction import FunctionQueryError
 from mcrit.server.utils import db_log_msg, get_username, jsonify, readMatchingParams, timing
 
 
@@ -78,7 +79,7 @@ class QueryResource:
 
     @timing
     def on_post_query_smda_function(self, req, resp):
-        """Match a single function (an SMDA report with one function, JSON body) synchronously; ``exclude_self_matches=true`` drops matches with the same sample; the other matching parameters as for ``/matches/sample/{sample_id}``. Answers the matching result."""
+        """Match a single function (an SMDA report with one function, JSON body) synchronously; ``exclude_self_matches=true`` drops matches with the same sample; the other matching parameters as for ``/matches/sample/{sample_id}``. Answers the matching result, or 400 for a report without exactly one function and for a function too small to get a MinHash."""
         parameters = readMatchingParams(self.index, req, resp, "QueryResource.on_post_query_smda_function")
         if parameters is None:
             return
@@ -95,7 +96,13 @@ class QueryResource:
         smda_function = req.media
         # McritClient.getMatchesForSmdaFunction sends it; only this route has a use for it
         exclude_self_matches = str(req.params.get("exclude_self_matches", "")).lower() == "true"
-        summary = self.index.getMatchesForSmdaFunction(smda_function, exclude_self_matches=exclude_self_matches, **parameters)
+        try:
+            summary = self.index.getMatchesForSmdaFunction(smda_function, exclude_self_matches=exclude_self_matches, **parameters)
+        except FunctionQueryError as error:
+            resp.data = jsonify({"status": "failed", "data": {"message": str(error)}})
+            resp.status = falcon.HTTP_400
+            db_log_msg(self.index, req, "QueryResource.on_post_query_smda_function - failed - unusable function.")
+            return
         resp.data = jsonify({"status": "successful", "data": summary})
         db_log_msg(self.index, req, "QueryResource.on_post_query_smda_function - success.")
 

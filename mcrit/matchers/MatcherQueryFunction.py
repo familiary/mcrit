@@ -8,6 +8,10 @@ if TYPE_CHECKING:
     from smda.common.SmdaReport import SmdaReport
 
 
+class FunctionQueryError(ValueError):
+    """A function query that cannot be answered for what was sent; the message says why and is safe to answer."""
+
+
 class MatcherQueryFunction(MatcherInterface):
     def _additional_setup(self):
         self.matcher_type = "MatcherQueryFunction"
@@ -23,9 +27,9 @@ class MatcherQueryFunction(MatcherInterface):
         for fun in smda_report.getFunctions():
             smda_function = fun
         if smda_function is None:
-            raise ValueError("SmdaReport does not contain any function.")
+            raise FunctionQueryError("The report does not contain any function.")
         if not self._worker.minhasher.isMinHashableFunction(smda_function):
-            raise ValueError("SmdaFunction is not MinHashable.")
+            raise FunctionQueryError("The function is too small to be matched: it gets no MinHash.")
         # create temporary objects similar to the stored samples/functions
         self._sample_entry = SampleEntry(smda_report)
         existing_sample_entry = self._storage.getSampleBySha256(smda_report.sha256)

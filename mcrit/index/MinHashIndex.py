@@ -18,7 +18,7 @@ from mcrit.index.MatchingParameters import applyMatchingPreset, resolveMatchingP
 from mcrit.index.SearchCursor import FullSearchCursor, MinimalSearchCursor, sortSpec
 from mcrit.index.SearchQueryParser import SearchQueryParser
 from mcrit.libs.utility import MAX_DECOMPRESSION_RATIO, MIN_IMPORT_DECOMPRESSED_SIZE, compress_encode, compress_encode_fragments, decompress_decode
-from mcrit.matchers.MatcherQueryFunction import MatcherQueryFunction
+from mcrit.matchers.MatcherQueryFunction import FunctionQueryError, MatcherQueryFunction
 from mcrit.minhash.EscaperFingerprint import FINGERPRINT_UNAVAILABLE, getCompatibilityThresholdsByArchitecture, getEscaperFingerprint, getEscaperFingerprints
 from mcrit.minhash.MinHash import MinHash
 from mcrit.minhash.MinHasher import MinHasher
@@ -943,7 +943,7 @@ class MinHashIndex(QueueRemoteCaller(Worker)):
         assert smda_report is not None and smda_report.xcfg is not None and smda_report.sha256 is not None
         function_offset = None
         if len(smda_report.xcfg) != 1:
-            raise ValueError("SmdaReport has to contain exactly one function.")
+            raise FunctionQueryError("The report has to contain exactly one function.")
         function_offset = int([k for k in smda_report.xcfg.keys()][0])
         matcher = MatcherQueryFunction(
             self,
