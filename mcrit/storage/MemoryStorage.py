@@ -333,7 +333,7 @@ class MemoryStorage(StorageInterface):
             for sample_id, sample_entry in self._samples.items():
                 if family_id == sample_entry.family_id:
                     self._samples[sample_id].is_library = update_information["is_library"]
-            self._families[family_id].num_library_samples = self._families[family_id].num_samples
+            self._families[family_id].num_library_samples = self._families[family_id].num_samples if update_information["is_library"] else 0
         # the family's own name is not a rename: merging a family into itself dropped it and then failed
         # on the lookup, or for family 0 doubled its counters. Compared with the stored name rather than
         # looked up, because another family may carry the same name
@@ -597,7 +597,11 @@ class MemoryStorage(StorageInterface):
                 if function_entry.family_id == family_id:
                     function_ids_to_modify.add(function_id)
             for function_id in function_ids_to_modify:
-                self._functions[function_id].family_id = 0
+                function_entry = self._functions[function_id]
+                function_entry.family_id = 0
+                if function_entry.pichash:
+                    self._pichashes[function_entry.pichash].remove((family_id, function_entry.sample_id, function_id))
+                    self._pichashes[function_entry.pichash].add((0, function_entry.sample_id, function_id))
             self._families[0].num_samples += len(sample_entries)
             self._families[0].num_functions += len(function_ids_to_modify)
             self._families[0].num_library_samples += len([s for s in sample_entries if s.is_library])
@@ -1215,6 +1219,9 @@ class MemoryStorage(StorageInterface):
                 if function_entry.pichash not in self._pichashes:
                     self._pichashes[function_entry.pichash] = set()
                 self._pichashes[function_entry.pichash].add((function_entry.family_id, function_entry.sample_id, function_entry.function_id))
+        # the content does not carry the counters: the next id follows the highest one stored
+        for name, entries in (("families", self._families), ("samples", self._samples), ("functions", self._functions)):
+            self._counters[name] = max(self._counters[name], max(entries, default=-1) + 1)
 
     def getStats(self, with_pichash=True) -> Dict[str, Any]:
         stats = {

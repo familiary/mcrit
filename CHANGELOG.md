@@ -27,6 +27,21 @@ reasoning is still at hand, rather than reconstructing it from the commit log at
   `/status` shows as `minhash_compatibility_by_architecture`. A value MCRIT does not know holds
   every architecture to it, as before. A test checks that the running smda still escapes those
   architectures as their 4.4.5 fingerprints say.
+- **On MongoDB, deleting family 0 while keeping its samples no longer zeroes its counters (#362).**
+  Those samples stay where they are, so nothing changes. `/status` used to show a smaller instance
+  until `recomputeFamilyStats` ran.
+- **Function names such as `sub_decode_config` become labels (#365).** They were taken for names
+  smda generates, because they start with `sub_` and a hex digit. Only names like `sub_401000` are
+  skipped now.
+- **On MongoDB, `num_pichashes` leaves out functions without a pichash (#366).** `/status` counted
+  their placeholder of zero as one more pichash.
+- **`migrate_xcfg_split --mode verify` finds lost functions (#367).** It now compares the function
+  counts up to the last id migrated, after finished and partial runs alike. A partial run on
+  `query_functions` is no longer reported as a loss.
+- **The in-memory storage no longer leaves wrong data behind after three operations (#371).** A
+  family un-flagged as library is no longer one, and samples kept from a deleted family match as
+  family 0 and can be deleted. Samples added after loading saved content no longer overwrite the
+  loaded ones.
 
 ## [1.18.0] - 2026-12-16
 

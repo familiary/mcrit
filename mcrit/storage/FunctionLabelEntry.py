@@ -30,7 +30,7 @@ class FunctionLabelEntry:
         a sample that exists already labels functions that may well be someone else's. The first
         report of a sample keeps every name its disassembly found, long and non-ASCII ones included.
         """
-        if not isinstance(function_name, str) or not function_name or _GENERATED_NAME.match(function_name):
+        if not isinstance(function_name, str) or not function_name or _GENERATED_NAME.fullmatch(function_name.strip()):
             return None
         if not checked:
             return function_name

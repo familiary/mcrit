@@ -232,7 +232,8 @@ def verify(source_db, target_db, sample_size, source_collection, xcfg_collection
 
     Sampling is restricted to the range the migration has actually reached, taken from the
     resume state unless overridden, so a partial rehearsal can be verified without every
-    not-yet-migrated function being reported as a loss.
+    not-yet-migrated function being reported as a loss. The function counts are compared over the
+    same range.
     """
     problems = []
     # exact counts, not estimated_document_count(): the latter reads cached collection
@@ -244,12 +245,20 @@ def verify(source_db, target_db, sample_size, source_collection, xcfg_collection
     if max_function_id is None:
         for state_document in target_db[STATE_COLLECTION].find({"_id": {"$regex": ":%s:%s$" % (source_collection, xcfg_collection)}}):
             if state_document.get("last_function_id") is not None:
-                max_function_id = max(max_function_id or 0, state_document["last_function_id"])
-    complete = max_function_id is None
-    if complete and target_count and source_count != target_count:
-        problems.append("function count mismatch: source %d target %d" % (source_count, target_count))
+                # query functions have negative ids, so there is no 0 to start from
+                last_function_id = state_document["last_function_id"]
+                max_function_id = last_function_id if max_function_id is None else max(max_function_id, last_function_id)
+    if max_function_id is None:
+        range_filter = {}
+        if target_count and source_count != target_count:
+            problems.append("function count mismatch: source %d target %d" % (source_count, target_count))
+    else:
+        range_filter = {"function_id": {"$lte": max_function_id}}
+        source_in_range = source_db[source_collection].count_documents(range_filter)
+        target_in_range = target_db[source_collection].count_documents(range_filter)
+        if source_in_range != target_in_range:
+            problems.append("function count mismatch: source %d target %d up to function_id %d" % (source_in_range, target_in_range, max_function_id))
 
-    range_filter = {} if complete else {"function_id": {"$lte": max_function_id}}
     pipeline = [{"$match": range_filter}, {"$sample": {"size": sample_size}}, {"$project": {"function_id": 1, "_xcfg": 1, "_id": 0}}]
     checked = 0
     empty_source = 0
@@ -348,8 +357,9 @@ def main():
     if args.out:
         with open(args.out, "w") as handle:
             json.dump(result, handle, indent=2, default=str)
-    problems = result.get("functions", {}).get("problems") if args.mode == "verify" else None
-    return 1 if problems else 0
+    if args.mode != "verify":
+        return 0
+    return 1 if any(result.get(collection, {}).get("problems") for collection in ("functions", "query_functions")) else 0
 
 
 if __name__ == "__main__":
