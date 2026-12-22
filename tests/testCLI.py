@@ -5,6 +5,7 @@ import contextlib
 import datetime
 import hashlib
 import io
+import json
 import logging
 import os
 import subprocess
@@ -250,6 +251,61 @@ class TestCLI(unittest.TestCase):
         self.assertIn("* MCRIT: \\x1b]0;title", output)
         self.assertIn("present in MCRIT but not in Malpedia", output)
         self.assertEqual(3, output.count("_unpacked\\x1b]0;title"))
+
+
+class TestExportImport(unittest.TestCase):
+    """What the server refuses is reported as such, and touches no file (#394)"""
+
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.path = os.path.join(folder.name, "backup.mcrit")
+
+    def _run(self, command, status_code, answer):
+        """The console's exit code and output when the server answers with status_code and answer"""
+        response = MagicMock(status_code=status_code, url="http://mcrit")
+        response.json.return_value = answer
+        output = io.StringIO()
+        exit_code = 0
+        with patch("requests.Session.request", return_value=response), patch("sys.argv", ["mcrit", "client", command, self.path]), redirect_stdout(output):
+            try:
+                McritConsole().run()
+            except SystemExit as exit:
+                exit_code = exit.code
+        return exit_code, output.getvalue()
+
+    def _write(self, text):
+        with open(self.path, "w") as fout:
+            fout.write(text)
+
+    def _read(self):
+        with open(self.path) as fin:
+            return fin.read()
+
+    def test_a_refused_export_leaves_the_file_alone(self):
+        self._write("last week's backup")
+        for status_code, reason in ((200, "Export exceeded assigned maximum memory limit"), (401, "no valid token"), (500, "it broke")):
+            with self.subTest(status_code=status_code):
+                exit_code, output = self._run("export", status_code, {"status": "failed", "data": {"message": reason}})
+                self.assertEqual(1, exit_code)
+                self.assertIn(reason, output)
+                self.assertNotIn("wrote export", output)
+                self.assertEqual("last week's backup", self._read())
+
+    def test_an_export_is_written(self):
+        exit_code, output = self._run("export", 200, {"status": "successful", "data": {"content": {}}})
+        self.assertEqual((0, f"wrote export to {self.path}.\n"), (exit_code, output))
+        self.assertEqual({"content": {}}, json.loads(self._read()))
+
+    def test_a_refused_import_says_why(self):
+        self._write("{}")
+        exit_code, output = self._run("import", 400, {"status": "failed", "data": {"message": "Import rejected: export has no valid version"}})
+        self.assertEqual(1, exit_code)
+        self.assertIn("Import rejected: export has no valid version", output)
+
+    def test_an_import_prints_its_report(self):
+        self._write("{}")
+        self.assertEqual((0, "{'num_samples_imported': 1}\n"), self._run("import", 200, {"status": "successful", "data": {"num_samples_imported": 1}}))
 
 
 class TestSubmitModes(unittest.TestCase):

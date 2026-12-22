@@ -11,7 +11,7 @@ from dotenv import load_dotenv
 from smda.common.SmdaReport import SmdaReport
 from smda.Disassembler import Disassembler
 
-from mcrit.client.McritClient import McritClient
+from mcrit.client.McritClient import McritClient, McritClientError
 from mcrit.storage.FamilyEntry import FamilyEntry
 from mcrit.storage.FunctionEntry import FunctionEntry
 from mcrit.storage.MatchingResult import MatchingResult
@@ -352,10 +352,19 @@ class McritConsole:
         else:
             print("Failed to retrieve status from the server.")
 
+    def _requestOrExit(self, request, *args, **kwargs):
+        """What the server answers to request; a refusal or failure is printed and ends the command with exit code 1"""
+        self.client.raise_client_errors = self.client.raise_server_errors = True
+        try:
+            return request(*args, **kwargs)
+        except McritClientError as error:
+            print(printable(error))
+            sys.exit(1)
+
     def _handle_import(self, args):
         if os.path.isfile(args.filepath):
             with open(args.filepath) as fin:
-                result = self.client.addImportData(json.load(fin))
+                result = self._requestOrExit(self.client.addImportData, json.load(fin))
                 print(result)
         else:
             print("Your <filepath> does not exist.")
@@ -364,7 +373,8 @@ class McritConsole:
         sample_ids = None
         if args.sample_ids is not None:
             sample_ids = [int(i) for i in args.sample_ids.split(",")]
-        result = self.client.getExportData(sample_ids=sample_ids)
+        result = self._requestOrExit(self.client.getExportData, sample_ids=sample_ids)
+        # opened only now: a failed export must not empty the file of an earlier one
         with open(args.filepath, "w") as fout:
             json.dump(result, fout, indent=1)
         print(f"wrote export to {args.filepath}.")
