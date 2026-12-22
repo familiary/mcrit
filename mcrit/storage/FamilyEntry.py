@@ -86,7 +86,7 @@ class FamilyEntry:
         family_entry.actors = list(actors) if isinstance(actors, list) else []
         samples = entry_dict.get("samples", None)
         if samples is not None:
-            family_entry.samples = {id: SampleEntry.fromDict(sample) for id, sample in samples.items()}
+            family_entry.samples = {int(id): SampleEntry.fromDict(sample) for id, sample in samples.items()}
         return family_entry
 
     def __str__(self):

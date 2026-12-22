@@ -525,7 +525,7 @@ class McritClient:
             return self._passthrough(response)
         data = self._handle(response)
         if data is not None:
-            return {i: FamilyEntry.fromDict(entry) for i, entry in data.items()}
+            return {int(k): FamilyEntry.fromDict(v) for k, v in data.items()}
         return None
 
     def isFamilyId(self, family_id: int) -> bool:
@@ -658,7 +658,7 @@ class McritClient:
         return {}
 
     def getSamples(self, start: int = 0, limit: int = 0) -> Optional[Dict[int, SampleEntry]]:
-        """GET /samples: samples keyed by id, from sample id ``start`` on and at most ``limit`` many (0 = all)."""
+        """GET /samples: samples keyed by id, from position ``start`` in the listing (not a sample id) on and at most ``limit`` many (0 = all)."""
         query_string = ""
         if (isinstance(start, int) and start >= 0) and (isinstance(limit, int) and limit >= 0):
             query_string = f"?start={start}&limit={limit}"
@@ -795,11 +795,12 @@ class McritClient:
         shortlist_size: Optional[int] = None,
         band_df_cutoff: Optional[int] = None,
         preset: Optional[str] = None,
+        bitness: Optional[int] = None,
     ) -> Optional[str]:
-        """Match a memory dump mapped at ``base_address`` against the corpus: disassembled with the local smda and sent to POST /query, or with ``disassemble_locally=False`` sent to POST /query/binary/mapped/{base_address} for the server to disassemble. Matching parameters as for requestMatchesForSmdaReport. Answers the job id, None when local disassembly failed."""
+        """Match a memory dump mapped at ``base_address`` against the corpus: disassembled with the local smda and sent to POST /query, or with ``disassemble_locally=False`` sent to POST /query/binary/mapped/{base_address} for the server to disassemble. ``bitness`` (32 or 64) is the dump's, decided by smda when left out. Matching parameters as for requestMatchesForSmdaReport. Answers the job id, None when local disassembly failed."""
         if disassemble_locally:
             disassembler = Disassembler()
-            smda_report = disassembler.disassembleBuffer(binary, base_address)
+            smda_report = disassembler.disassembleBuffer(binary, base_address, bitness=bitness)
             if smda_report.status == "error":
                 return None
             return self.requestMatchesForSmdaReport(
@@ -816,6 +817,8 @@ class McritClient:
         params = self._getMatchingRequestParams(
             minhash_threshold, pichash_size, force_recalculation, band_matches_required, shortlist_size=shortlist_size, band_df_cutoff=band_df_cutoff, preset=preset
         )
+        if bitness is not None:
+            params["bitness"] = bitness
         response = self._session.post(f"{self.mcrit_server}/query/binary/mapped/{base_address}", binary, headers=self.headers, params=params, timeout=self.timeout)
         if self.raw:
             return self._passthrough(response)
@@ -1194,7 +1197,7 @@ class McritClient:
     ###########################################
 
     def getExportData(self, sample_ids: Optional[List[int]] = None, compress_data: bool = True) -> Optional[Dict[str, Any]]:
-        """GET /export or /export/{sample_ids}: the export of the whole instance or of the given samples, for addImportData on another instance; ``compress_data`` compresses the function entries per sample.
+        """GET /export or /export/{sample_ids}: the export of the whole instance or of the given samples, for addImportData on another instance; ``compress_data`` compresses the function entries per sample. An empty ``sample_ids`` answers {} without a request.
 
         Raises:
             ValueError: when ``sample_ids`` is not a list of int
@@ -1203,6 +1206,9 @@ class McritClient:
         result_data = {}
         if sample_ids is not None:
             if isinstance(sample_ids, list) and all(isinstance(item, int) for item in sample_ids):
+                if not sample_ids:
+                    # without ids the URL would be /export/, which is the export of the whole instance
+                    return {}
                 sample_ids_as_str = ",".join([str(sample_id) for sample_id in sample_ids])
                 response = self._session.get(f"{self.mcrit_server}/export/{sample_ids_as_str}{compress_uri_param}", headers=self.headers, timeout=self.timeout)
                 result_data = self._passthrough(response) if self.raw else self._handle(response)

@@ -193,6 +193,29 @@ class TestCLI(unittest.TestCase):
                 self.assertEqual(["out", "sample.exe"], sorted(os.listdir(tmp_dir)))
                 self.assertEqual(job_id == valid, console.client.awaitResult.called)
 
+    def testQueryHandsOnTheAddressAndBitness(self):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            dump_path = os.path.join(tmp_dir, "dump.bin")
+            with open(dump_path, "wb") as fout:
+                fout.write(b"\x90" * 64)
+            for options, base_address, bitness in [
+                (["-a", "0x400000", "-b", "64"], 0x400000, 64),
+                (["-a", "4096", "-b", "32"], 4096, 32),
+                (["-a", "0x400000"], 0x400000, None),
+                (["-a", "0"], 0, None),
+                (["-a", "0x0"], 0, None),
+            ]:
+                with self.subTest(options=options):
+                    console = McritConsole()
+                    console.client = MagicMock()
+                    console.client.requestMatchesForMappedBinary.return_value = None
+                    with contextlib.redirect_stdout(io.StringIO()):
+                        console._handle_query(console.parser.parse_args(["client", "query", dump_path, *options]))
+                    console.client.requestMatchesForUnmappedBinary.assert_not_called()
+                    console.client.requestMatchesForMappedBinary.assert_called_once_with(
+                        b"\x90" * 64, disassemble_locally=False, base_address=base_address, force_recalculation=False, bitness=bitness
+                    )
+
     def testBidirectionalControlsAreEscaped(self):
         self.assertEqual("a\\u202eb\\u2066c\\u2069d", printable("a\u202eb\u2066c\u2069d"))
 

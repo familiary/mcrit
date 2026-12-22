@@ -143,7 +143,7 @@ class FamilyResource:
 
     @timing
     def on_get_collection(self, req, resp):
-        """All families keyed by id; optional ``start`` (first family id) and ``limit``."""
+        """All families keyed by id; optional ``start`` (position in the listing, not a family id) and ``limit``."""
         db_log_msg(self.index, req, "FamilyResource.on_get_collection")
         # parse optional request parameters
         start_index = 0

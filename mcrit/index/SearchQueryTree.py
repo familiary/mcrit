@@ -180,6 +180,23 @@ class SearchFieldResolver(BaseVisitor):
         return OrNode(children)
 
 
+class UnknownFieldResolver(BaseVisitor):
+    """
+    UnknownFieldResolver turns a condition on a field the searched entries don't have back into the search term it
+    was typed as. The parser reads any "<word>:<rest>" as a condition, and "CWinApp::Run" is one of those.
+    """
+
+    def __init__(self, known_fields) -> None:
+        super().__init__()
+        self.known_fields = known_fields
+
+    def visitSearchConditionNode(self, node: SearchConditionNode):
+        # "statistics.num_functions" is a value inside of the field "statistics"
+        if node.field.split(".")[0] in self.known_fields:
+            return node
+        return SearchTermNode(f"{node.field}:{node.operator}{node.value}")
+
+
 class FilterSingleElementLists(BaseVisitor):
     """
     FilterSingleElementLists replaces And(node) as well as Or(node) by node.

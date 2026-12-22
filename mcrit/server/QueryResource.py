@@ -55,7 +55,7 @@ class QueryResource:
 
     @timing
     def on_post_query_binary_mapped(self, req, resp, base_address=None):
-        """Schedule disassembly and matching of a memory dump (request body) mapped at ``base_address``; matching parameters as for ``/matches/sample/{sample_id}``. Answers the job id."""
+        """Schedule disassembly and matching of a memory dump (request body) mapped at ``base_address``; optional ``bitness`` (32/64), decided by smda when left out; matching parameters as for ``/matches/sample/{sample_id}``. Answers the job id."""
         parameters = readMatchingParams(self.index, req, resp, "QueryResource.on_post_query_binary_mapped")
         if parameters is None:
             return
@@ -69,10 +69,19 @@ class QueryResource:
             resp.status = falcon.HTTP_400
             db_log_msg(self.index, req, "QueryResource.on_post_query_binary_mapped - failed - no POST body.")
             return
+        bitness = None
+        # a blank value (falcon keeps "?bitness=" as an empty string) is as good as absent
+        if req.params.get("bitness"):
+            if req.params["bitness"] not in ["32", "64"]:
+                resp.data = jsonify({"status": "failed", "data": {"message": "bitness must be 32 or 64."}})
+                resp.status = falcon.HTTP_400
+                db_log_msg(self.index, req, "QueryResource.on_post_query_binary_mapped - failed - invalid bitness.")
+                return
+            bitness = int(req.params["bitness"])
         # convert string to int. 0 means figure out base automatically.
         base_address = int(base_address, 0) if base_address is not None else 0
         binary = req.stream.read()
-        summary = self.index.getMatchesForMappedBinary(binary, base_address, username=get_username(req), **parameters)
+        summary = self.index.getMatchesForMappedBinary(binary, base_address, bitness=bitness, username=get_username(req), **parameters)
         resp.data = jsonify({"status": "successful", "data": summary})
         db_log_msg(self.index, req, "QueryResource.on_post_query_binary_mapped - success.")
 

@@ -12,6 +12,7 @@ from unittest.mock import patch
 import falcon.testing
 import pymongo
 import pytest
+from smda.common.SmdaReport import SmdaReport
 
 from mcrit.config.McritConfig import McritConfig
 from mcrit.config.StorageConfig import StorageConfig
@@ -73,6 +74,39 @@ class SampleSha256Test(unittest.TestCase):
         self.assertEqual(1, len(self.client.simulate_get("/samples").json["data"]))
         # the lookup itself does not read an object as an operator either
         self.assertIsNone(self.storage.getSampleBySha256({"$regex": "^ab"}))
+
+    def test_the_case_of_a_sha256_does_not_matter(self):
+        stored = self.client.simulate_post("/samples", json=self._report("ab" * 32)).json["data"]["sample_info"]
+        again = self.client.simulate_post("/samples", json=self._report("AB" * 32)).json["data"]
+        self.assertTrue(again["existed"])
+        self.assertEqual(stored["sample_id"], again["sample_info"]["sample_id"])
+        self.assertEqual(1, len(self.client.simulate_get("/samples").json["data"]))
+        for sha256 in ("ab" * 32, "AB" * 32):
+            with self.subTest(sha256=sha256):
+                self.assertEqual(stored, self.client.simulate_get(f"/samples/sha256/{sha256}").json["data"])
+                self.assertEqual(stored, self.client.simulate_get("/search/samples", params={"query": sha256}).json["data"]["sha_match"])
+
+    def test_a_sha256_first_submitted_in_uppercase_is_stored_in_lowercase(self):
+        result = self.client.simulate_post("/samples", json=self._report("AB" * 32))
+        self.assertEqual("ab" * 32, result.json["data"]["sample_info"]["sha256"])
+
+    def test_a_sample_stored_in_uppercase_before_is_still_found(self):
+        with open(EXAMPLE_REPORT) as fjson:
+            report = SmdaReport.fromDict(json.load(fjson))
+        assert report is not None
+        report.sha256 = "AB" * 32
+        stored = self.storage.addSmdaReport(report)
+        assert stored is not None
+        for sha256 in ("ab" * 32, "AB" * 32):
+            with self.subTest(sha256=sha256):
+                self.assertEqual(stored.sample_id, self.client.simulate_get(f"/samples/sha256/{sha256}").json["data"]["sample_id"])
+                self.assertTrue(self.client.simulate_post("/samples", json=self._report(sha256)).json["data"]["existed"])
+        # and so are its functions, by a later report that names them
+        report = self._report("ab" * 32)
+        next(iter(report["xcfg"].values()))["metadata"]["function_name"] = "decrypt_config"
+        self.assertTrue(self.client.simulate_post("/samples", json=report).json["data"]["existed"])
+        labels = [label.function_label for entry in self.storage.getFunctionsBySampleId(stored.sample_id) or [] for label in entry.function_labels]
+        self.assertIn("decrypt_config", labels)
 
     def _report_with_pic_hash(self, sha256, pic_hash):
         report = self._report(sha256)

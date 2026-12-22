@@ -260,7 +260,7 @@ class SampleResource:
 
     @timing
     def on_get_collection(self, req, resp):
-        """All samples keyed by id; optional ``start`` (first sample id) and ``limit``."""
+        """All samples keyed by id; optional ``start`` (position in the listing, not a sample id) and ``limit``."""
         # parse optional request parameters
         start_index = 0
         if "start" in req.params:
