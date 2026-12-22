@@ -168,7 +168,8 @@ class MatchingResult:
             self.filterToFunctionScore(min_score=self.filter_values["filter_function_min_score"])
         if self.filter_values.get("filter_function_max_score", None):
             self.filterToFunctionScore(max_score=self.filter_values["filter_function_max_score"])
-        if self.filter_values.get("filter_function_offset", None):
+        # 0 is an offset like any other, unlike for the scores and counts
+        if self.filter_values.get("filter_function_offset", None) is not None:
             self.filterToFunctionOffset(self.filter_values["filter_function_offset"])
         if self.filter_values.get("filter_exclude_pic", None):
             self.excludePicMatches()
@@ -273,13 +274,10 @@ class MatchingResult:
         self.is_pic_filtered = True
 
     def filterToSampleCount(self, min_samples=None, max_samples=None):
-        """reduce contained matches to those with a maximum of <max_sample_count> matched samples"""
-        matched_samples_by_function_id = {}
-        for function_match in self.filtered_function_matches:
-            if function_match.function_id not in matched_samples_by_function_id:
-                matched_samples_by_function_id[function_match.function_id] = []
-            if function_match.matched_sample_id not in matched_samples_by_function_id[function_match.function_id]:
-                matched_samples_by_function_id[function_match.function_id].append(function_match.matched_sample_id)
+        """reduce contained matches to those of functions that matched <min_samples> to <max_samples> samples, whatever other filters hide"""
+        matched_samples_by_function_id: Dict[int, set] = {}
+        for function_match in self.function_matches:
+            matched_samples_by_function_id.setdefault(function_match.function_id, set()).add(function_match.matched_sample_id)
         if min_samples is not None:
             self.filtered_function_matches = [
                 function_match for function_match in self.filtered_function_matches if len(matched_samples_by_function_id[function_match.function_id]) >= min_samples
@@ -291,15 +289,11 @@ class MatchingResult:
         self.is_sample_count_filtered = True
 
     def filterToFamilyCount(self, max_family_count):
-        """reduce contained matches to those with a maximum of <max_family_count> matched families"""
-        matched_families_by_function_id = {}
-        for function_match in self.filtered_function_matches:
-            if function_match.function_id not in matched_families_by_function_id:
-                matched_families_by_function_id[function_match.function_id] = []
-            if function_match.matched_family_id not in matched_families_by_function_id[function_match.function_id]:
-                matched_families_by_function_id[function_match.function_id].append(function_match.matched_family_id)
+        """reduce contained matches to those of functions that matched at most <max_family_count> families, whatever other filters hide"""
         self.filtered_function_matches = [
-            function_match for function_match in self.filtered_function_matches if len(matched_families_by_function_id[function_match.function_id]) <= max_family_count
+            function_match
+            for function_match in self.filtered_function_matches
+            if len(self.function_id_to_family_ids_matched.get(function_match.function_id, ())) <= max_family_count
         ]
         self.is_family_count_filtered = True
 
@@ -604,7 +598,9 @@ class MatchingResult:
             g = Graph()
             for index, link_a in enumerate(links):
                 g.addNode(link_a.offset)
-                offset_to_link[link_a.offset] = link_a
+                # links come best first, and a function has several to one family if the hunt was not limited to the strongest
+                if link_a.offset not in offset_to_link:
+                    offset_to_link[link_a.offset] = link_a
                 for link_b in links[index:]:
                     if link_a.offset in all_function_links and link_b.offset in all_function_links[link_a.offset]:
                         g.addEdge(link_a.offset, link_b.offset)

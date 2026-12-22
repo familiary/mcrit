@@ -122,6 +122,72 @@ class MinHashingTestSuite(unittest.TestCase):
         assert len(filtered_result.getFunctionMatches()) == 715
         assert len(set([match.function_id for match in filtered_result.getFunctionMatches()])) == 513
 
+    def _loadMatchingReport(self):
+        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "example_matching_report.json")) as fjson:
+            return json.load(fjson)
+
+    def testCountFiltersCountAllMatches(self):
+        """which other filters hide a match, and when they run, must not change how many families
+        and samples its function is counted with"""
+        match_json = self._loadMatchingReport()
+        library_flag = MatcherFlags.IS_MINHASH_FLAG | MatcherFlags.IS_LIBRARY_FLAG
+        match_json["matches"]["functions"] = [
+            {"fid": 10, "num_bytes": 300, "offset": 0x1000, "matches": [[1, 0, 500, 100.0, MatcherFlags.IS_MINHASH_FLAG], [3, 2, 900, 60.0, library_flag]]},
+            {"fid": 11, "num_bytes": 300, "offset": 0x1100, "matches": [[1, 0, 501, 100.0, MatcherFlags.IS_MINHASH_FLAG]]},
+        ]
+        for count_filter, expected in (
+            ({"filter_max_num_families": 1}, {11}),
+            ({"filter_max_num_samples": 1}, {11}),
+            ({"filter_min_num_samples": 2}, {10}),
+        ):
+            for other_filter in ({}, {"filter_library_min_score": 80}, {"filter_function_min_score": 80}):
+                with self.subTest(count_filter=count_filter, other_filter=other_filter):
+                    result = MatchingResult.fromDict(match_json)
+                    result.setFilterValues({**count_filter, **other_filter})
+                    result.applyFilterValues()
+                    self.assertEqual(expected, {match.function_id for match in result.filtered_function_matches})
+
+    def testFunctionOffsetZeroIsAFilterValue(self):
+        """shellcode often starts at offset 0; only a missing offset or None means no filter"""
+        match_json = self._loadMatchingReport()
+        match_json["matches"]["functions"] = [
+            {"fid": 10, "num_bytes": 300, "offset": 0, "matches": [[1, 0, 500, 100.0, MatcherFlags.IS_MINHASH_FLAG]]},
+            {"fid": 11, "num_bytes": 300, "offset": 0x40, "matches": [[1, 0, 501, 100.0, MatcherFlags.IS_MINHASH_FLAG]]},
+        ]
+        for filter_values, expected in (
+            ({"filter_function_offset": 0}, [10]),
+            ({"filter_function_offset": 0x40}, [11]),
+            ({"filter_function_offset": None}, [10, 11]),
+            ({}, [10, 11]),
+        ):
+            with self.subTest(filter_values=filter_values):
+                result = MatchingResult.fromDict(match_json)
+                result.setFilterValues(filter_values)
+                result.applyFilterValues()
+                self.assertEqual(expected, [match.function_id for match in result.filtered_function_matches])
+
+    def testLinkHuntClusterKeepsTheStrongestLinkOfAFunction(self):
+        """with strongest_per_family off, a function has several links to one family"""
+        match_json = self._loadMatchingReport()
+        match_json["matches"]["functions"] = [
+            {
+                "fid": 10,
+                "num_bytes": 300,
+                "offset": 0x1000,
+                "matches": [[1, 0, 500, 55.0, MatcherFlags.IS_MINHASH_FLAG], [1, 7, 900, 100.0, MatcherFlags.IS_MINHASH_FLAG], [1, 8, 901, 70.0, MatcherFlags.IS_MINHASH_FLAG]],
+            },
+        ]
+        function_entry = FunctionEntry.__new__(FunctionEntry)
+        function_entry.offset, function_entry.architecture, function_entry.xcfg = 0x1000, "intel", None
+        for strongest_per_family, num_links in ((True, 1), (False, 3)):
+            with self.subTest(strongest_per_family=strongest_per_family):
+                result = MatchingResult.fromDict(match_json)
+                links = result.getLinkHuntResults(strongest_per_family=strongest_per_family)
+                self.assertEqual(num_links, len(links))
+                (cluster,) = result.clusterLinkHuntResult([function_entry], links)
+                self.assertEqual([100.0], [link.matched_score for link in cluster["links"]])
+                self.assertEqual(max(link.matched_link_score for link in links), cluster["max_score"])
+
     def testUniqueFamilyScoreUsesTheBestMatchOfAFunction(self):
         # #157: a function matched twice within one family (two samples, two scores) must
         # contribute its best score to the unique family score, regardless of match order
@@ -279,6 +345,18 @@ class MinHashingTestSuite(unittest.TestCase):
         self.assertEqual(expected_flags, flagged.getMatchTuple()[4])
         self.assertEqual("Function: fid(%d)" % flagged.function_id, str(flagged)[: len("Function: fid(%d)" % flagged.function_id)])
         self.assertTrue(str(flagged).endswith("flags(mp.)"))
+
+    def testLibrarySamplesStayLibrariesOnTheWire(self):
+        match_json = self._loadMatchingReport()
+        match_json["matches"]["samples"][0]["is_library"] = True
+        match_json["matches"]["samples"][1]["is_library"] = False
+        matching_result = MatchingResult.fromDict(match_json)
+        self.assertEqual(1, matching_result.num_original_library_matches)
+        wire = matching_result.toDict()
+        self.assertEqual(match_json["matches"]["samples"], wire["matches"]["samples"])
+        reparsed = MatchingResult.fromDict(wire)
+        self.assertEqual(1, reparsed.num_original_library_matches)
+        self.assertEqual([0], [match.sample_id for match in reparsed.getSampleMatches(library_only=True)])
 
     def testQueryResultKeepsItsNegativeFunctionIdsOnTheWire(self):
         """a query result's function ids are negative on the wire; fromDict folds the sign into

@@ -373,7 +373,7 @@ class UniqueBlocksResult:
         for pichash, result in self.unique_blocks.items():
             if pichash not in yara_blocks:
                 continue
-            yarafied = f"        /* picblockhash: {pichash} - coverage: {len(result['samples'])}/{block_cover['num_samples_covered']} samples.\n"
+            yarafied = f"        /* picblockhash: {pichash} - coverage: {len(result['samples'])}/{self.statistics['num_samples']} samples.\n"
             maxlen_ins = max([len(ins[1]) for ins in result["instructions"]])
             for ins in result["instructions"]:
                 yarafied += f"         * {ins[1]:{maxlen_ins}} | {ins[2]} {ins[3]}\n"

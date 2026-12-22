@@ -786,8 +786,9 @@ class MatcherInterface:
 
     def _countPackedTuples(self, candidate_pairs) -> int:
         count = 0
-        for candidate_ids in candidate_pairs.values():
-            count += len(candidate_ids)
+        for function_id, candidate_ids in candidate_pairs.items():
+            # a function is not compared with itself, see _unrollGroupsAsPackedTuples
+            count += len(candidate_ids) - (function_id in candidate_ids)
         quotient, remainder = divmod(count, self._worker.config.MINHASH_CONFIG.MINHASH_MATCHING_CANDIDATE_WORKPACK_SIZE)
         LOGGER.info("Processing a total of %d candidates.", count)
         return quotient + int(bool(remainder))  # always round up
@@ -797,7 +798,6 @@ class MatcherInterface:
         # All were identical
         packed_tuples: List[List[Tuple[int, int, bytes, int, int, bytes]]] = []
         current_pack: List[Tuple[int, int, bytes, int, int, bytes]] = []
-        count = 0
         for function_id_a, candidate_ids in sorted(candidate_pairs.items()):
             for function_id_b in sorted(candidate_ids):
                 if function_id_a == function_id_b:
@@ -809,12 +809,9 @@ class MatcherInterface:
                 # the candidate groups only contain function_ids that are present in the cache
                 assert minhash_a is not None and minhash_b is not None and sample_id_a is not None and sample_id_b is not None
                 current_pack.append((sample_id_a, function_id_a, minhash_a, sample_id_b, function_id_b, minhash_b))
-                if count < self._worker.config.MINHASH_CONFIG.MINHASH_MATCHING_CANDIDATE_WORKPACK_SIZE:
-                    count += 1
-                else:
+                if len(current_pack) >= self._worker.config.MINHASH_CONFIG.MINHASH_MATCHING_CANDIDATE_WORKPACK_SIZE:
                     yield current_pack
                     current_pack = []
-                    count = 0
         if current_pack:
             yield current_pack
         return packed_tuples
