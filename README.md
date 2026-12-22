@@ -85,7 +85,7 @@ Regardless of your choice for installation, once running you can interact with t
 
 ### MCRIT Client
 
-We have created a Python client module that is capable of working with all available endpoints of the server. The endpoints themselves are listed in the generated [API reference](docs/api_reference.md), together with the client method for each.
+We have created a Python client module that is capable of working with all available endpoints of the server. The endpoints themselves are listed in the generated [API reference](docs/api_reference.md), together with the client method for each. A running server describes them as OpenAPI 3.2 at `GET /openapi.json` (also in the repository as [openapi.json](mcrit/server/openapi.json)), for API tools and client generators.
 Documentation for this client module is currently in development.
 
 ### MCRIT CLI
