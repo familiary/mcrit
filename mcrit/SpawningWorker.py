@@ -254,6 +254,7 @@ class SpawningWorker(Worker):
     def run(self):
         self._alive = True
         self._needs_lock_reconcile = False
+        self._startCallbacks()
         backoff_seconds = 1
         while self._alive:
             try:

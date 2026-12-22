@@ -102,6 +102,8 @@ class MongoQueue:
         # mcrit.queue.retention), so that this module stays free of mcrit imports.
         self.retention_seconds: float = 0
         self.transient_methods: frozenset = frozenset()
+        # the job callbacks of this queue (mcrit.queue.callbacks), set by QueueFactory as well
+        self.callbacks: Any = None
         # overridden by QueueFactory from QUEUE_CLEAN_INTERVAL
         self.clean_interval: float = queue_config.QUEUE_CLEAN_INTERVAL
         # worker liveness (#150): a worker refreshes its heartbeat while polling, and a

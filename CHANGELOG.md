@@ -15,6 +15,21 @@ reasoning is still at hand, rather than reconstructing it from the commit log at
 
 ## [Unreleased]
 
+### Added
+
+- **A job can tell a callback URL that it has ended (#338).** Every request that schedules a job
+  takes `callback_url`; once the job has finished, failed or was terminated, one `POST` with its
+  id, method, state, result id and error goes there, so a pipeline no longer polls
+  `GET /jobs/{job_id}`. The request is signed as Standard Webhooks describes (`webhook-id`,
+  `webhook-timestamp`, `webhook-signature`), and what is not answered with a 2xx is tried again
+  after 10 and 60 seconds under the same id. Off by default: `QUEUE_CALLBACK_ALLOWED_HOSTS`
+  lists the hosts and ports that may be called and `QUEUE_CALLBACK_SECRET` holds the signing
+  secret, on the server and on every worker, and any other URL answers 400 before anything is
+  scheduled. The list names hosts, not the addresses they resolve to. A worker sends from a
+  thread next to its job loop, so a slow receiver delays no job, but a callback of an instance
+  whose workers are all stopped waits for one to start. `McritClient` has no parameter for it
+  yet. See `docs/job-callbacks.md`.
+
 ### Fixed
 
 - **Minhashes and pichashes are stale by their own architecture's escaping (#345).** smda declares

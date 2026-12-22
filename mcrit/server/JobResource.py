@@ -8,7 +8,7 @@ import falcon
 from mcrit.index.MinHashIndex import MinHashIndex
 from mcrit.queue.LocalQueue import Job
 from mcrit.queue.QueueRemoteCalls import JobNotFoundError, JobNotRerunnableError
-from mcrit.server.utils import db_log_msg, get_username, jsonify, timing
+from mcrit.server.utils import callback_options, db_log_msg, get_username, jsonify, timing
 
 
 def _csv_items(value):
@@ -198,7 +198,7 @@ class JobResource:
             db_log_msg(self.index, req, "JobResource.on_post_rerun - failed - invalid job_id.")
             return
         try:
-            new_job_id = self.index.rerunJob(job_id, username=get_username(req))
+            new_job_id = self.index.rerunJob(job_id, username=get_username(req), **callback_options(req))
         except JobNotFoundError as error:
             resp.status = falcon.HTTP_404
             resp.data = jsonify({"status": "failed", "data": {"message": str(error)}})
