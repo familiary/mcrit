@@ -319,7 +319,7 @@ class MemoryStorage(StorageInterface):
                 label_username = username or "anonymous"
                 is_known_label = any(label.username == label_username and label.function_label == function_name for label in function_entry.function_labels)
                 if not is_known_label:
-                    function_entry.function_labels.append(FunctionLabelEntry(function_name, label_username))
+                    function_entry.function_labels.append(FunctionLabelEntry(function_name, label_username, source=update_information.get("label_source")))
         return True
 
     def modifyFamily(self, family_id: int, update_information: dict) -> bool:
@@ -930,6 +930,25 @@ class MemoryStorage(StorageInterface):
             if function_entry:
                 function_entries[function_id] = function_entry
         return function_entries
+
+    def getFunctionNamingByIds(self, function_ids: Iterable[int], named_only: bool = False) -> Dict[int, Dict[str, Any]]:
+        naming = {}
+        for function_id in function_ids:
+            function_entry = self._functions.get(function_id) if function_id >= 0 else None
+            if function_entry is None:
+                continue
+            # read back as stored, so a caller gets the same labels whichever storage answers
+            function_labels = [FunctionLabelEntry.fromDict(label.toDict()) for label in function_entry.function_labels]
+            if named_only and FunctionLabelEntry.currentLabel(function_entry.function_name, function_labels) is None:
+                continue
+            naming[function_id] = {
+                "function_id": function_id,
+                "sample_id": function_entry.sample_id,
+                "family_id": function_entry.family_id,
+                "function_name": function_entry.function_name,
+                "function_labels": function_labels,
+            }
+        return naming
 
     def getFunctionById(self, function_id: int, with_xcfg=False) -> Optional["FunctionEntry"]:
         function_entry = None

@@ -738,9 +738,30 @@ class McritClient:
         if data is not None:
             return FunctionEntry.fromDict(data)
 
-    def modifyFunction(self, function_id: int, function_name: str) -> Optional[Dict[str, Any]]:
-        """PUT /functions/{function_id}: rename a function; the name is also recorded as a label by this client's username. Answers the confirmation message, None when rejected."""
-        response = self._session.put(f"{self.mcrit_server}/functions/{function_id}", {"function_name": function_name}, headers=self.headers, timeout=self.timeout)
+    def modifyFunction(self, function_id: int, function_name: str, label_source: Optional[Dict[str, Any]] = None) -> Optional[Dict[str, Any]]:
+        """PUT /functions/{function_id}: rename a function; the name is also recorded as a label by this client's username. Answers the confirmation message, None when rejected.
+
+        ``label_source`` says where the name came from, ``{"type": "match", "function_id": ..., "score": ...}`` as a suggestion of getLabelSuggestions carries it; without one the label is recorded as typed by hand.
+        """
+        update: Dict[str, Any] = {"function_name": function_name}
+        if label_source is not None:
+            update["label_source"] = label_source
+        response = self._session.put(f"{self.mcrit_server}/functions/{function_id}", json=update, headers=self.headers, timeout=self.timeout)
+        if self.raw:
+            return self._passthrough(response)
+        return self._handle(response)
+
+    def getLabelSuggestions(self, sample_id: int, min_score: Optional[float] = None, job_id: Optional[str] = None) -> Optional[Dict[str, Any]]:
+        """GET /samples/{sample_id}/label_suggestions: names for the sample's unnamed functions, from the named functions a finished matching job matched them with.
+
+        ``match_status`` is "finished" with ``suggestions``, or "pending" or "missing" when the sample has no finished match yet; ``min_score`` (0-100) leaves out weaker matches and ``job_id`` names the matching job to use. None for an unknown sample or an unusable job.
+        """
+        params: Dict[str, Any] = {}
+        if min_score is not None:
+            params["min_score"] = min_score
+        if job_id is not None:
+            params["job_id"] = job_id
+        response = self._session.get(f"{self.mcrit_server}/samples/{sample_id}/label_suggestions", params=params, headers=self.headers, timeout=self.timeout)
         if self.raw:
             return self._passthrough(response)
         return self._handle(response)

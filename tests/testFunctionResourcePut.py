@@ -23,7 +23,7 @@ class FunctionResourcePutTest(unittest.TestCase):
         resp = falcon.Response()
         FunctionResource(index).on_put(_put("/functions/7", {"function_name": "  decrypt_config "}, {"username": "alice"}), resp, function_id=7)
         self.assertEqual(falcon.HTTP_200, resp.status)
-        index.modifyFunction.assert_called_once_with(7, {"function_name": "decrypt_config"}, username="alice")
+        index.modifyFunction.assert_called_once_with(7, {"function_name": "decrypt_config", "label_source": {"type": "manual"}}, username="alice")
         assert resp.data is not None
         self.assertEqual("successful", json.loads(resp.data)["status"])
 

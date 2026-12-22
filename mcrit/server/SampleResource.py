@@ -6,6 +6,8 @@ import unicodedata
 import falcon
 
 from mcrit.index.MinHashIndex import MinHashIndex
+from mcrit.queue.QueueRemoteCalls import JobNotFoundError
+from mcrit.server.JobResource import _normalizeObjectId
 from mcrit.server.utils import db_log_msg, get_username, jsonify, timing
 
 
@@ -376,3 +378,37 @@ class SampleResource:
         data = {function_entry.function_id: function_entry.toDict() for function_entry in sorted(function_entries, key=lambda func: func.offset)}
         resp.data = jsonify({"status": "successful", "data": data})
         db_log_msg(self.index, req, "SampleResource.on_get_functions - success.")
+
+    @timing
+    def on_get_label_suggestions(self, req, resp, sample_id=None):
+        """Names for the unnamed functions of a sample, each from its best named match in a finished matching job; nothing is matched here. ``min_score`` (0-100) leaves out weaker matches, ``job_id`` names the job to use instead of the sample's newest finished match against the corpus. ``match_status`` is ``finished`` with ``suggestions``, or ``pending`` or ``missing`` with none. Unknown sample or job ids answer 404, an unusable ``min_score`` or job 400."""
+
+        def fail(status, message, reason):
+            resp.status = status
+            resp.data = jsonify({"status": "failed", "data": {"message": message}})
+            db_log_msg(self.index, req, f"SampleResource.on_get_label_suggestions - failed - {reason}.")
+
+        min_score = 0.0
+        if "min_score" in req.params:
+            try:
+                min_score = float(req.params["min_score"])
+            except (TypeError, ValueError):
+                min_score = -1.0
+            # not (0 <= x <= 100) also refuses nan
+            if not 0 <= min_score <= 100:
+                return fail(falcon.HTTP_400, "min_score must be a number from 0 to 100.", "invalid min_score")
+        job_id = None
+        if "job_id" in req.params:
+            job_id = _normalizeObjectId(req.params["job_id"] if isinstance(req.params["job_id"], str) else None)
+            if job_id is None:
+                return fail(falcon.HTTP_400, "Valid JobIDs are hexstrings with 24 characters.", "invalid job_id")
+        if sample_id is None or not self.index.isSampleId(sample_id):
+            return fail(falcon.HTTP_404, "We don't have a sample with that id.", f"unknown sample_id {sample_id}")
+        try:
+            suggestions = self.index.getLabelSuggestions(sample_id, min_score=min_score, job_id=job_id)
+        except JobNotFoundError:
+            return fail(falcon.HTTP_404, "We don't have a job with that id.", f"unknown job_id {job_id}")
+        except ValueError as error:
+            return fail(falcon.HTTP_400, str(error), f"unusable job_id {job_id}")
+        resp.data = jsonify({"status": "successful", "data": suggestions})
+        db_log_msg(self.index, req, f"SampleResource.on_get_label_suggestions - success - sample_id {sample_id}.")

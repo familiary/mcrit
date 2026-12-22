@@ -264,6 +264,7 @@ def get_app():
     #
     _app.add_route("/samples/sha256/{sample_sha256}", sample_resource, suffix="by_sha256")
     _app.add_route("/samples/{sample_id:int}/functions", sample_resource, suffix="functions")
+    _app.add_route("/samples/{sample_id:int}/label_suggestions", sample_resource, suffix="label_suggestions")
     # the SMDA report the sample was submitted as, rebuilt from storage (#94)
     _app.add_route("/samples/{sample_id:int}/smda", sample_resource, suffix="smda_report")
     # the raw submitted binary, when the instance keeps and serves them (STORAGE_KEEP_/STORAGE_SERVE_SUBMITTED_BINARIES, #95)
