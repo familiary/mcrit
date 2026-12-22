@@ -3718,6 +3718,28 @@ class MongoDbStorage(StorageInterface):
                 matches.setdefault(encoded_to_decoded[hit["_pichash"]], set()).add((hit["family_id"], hit["sample_id"], hit["function_id"]))
         return matches
 
+    def getPicHashCounts(self, pichashes: List[int]) -> Dict[int, Dict[str, int]]:
+        # padded on a padded instance; otherwise either spelling of a value may be stored (#145)
+        padded = self.isPichashPadded()
+        encoded_to_decoded = {}
+        for pichash in set(pichashes):
+            if not pichash:
+                continue
+            for encoded in [encode_pichash_value(pichash, padded=True)] if padded else pichash_value_variants(pichash):
+                encoded_to_decoded[encoded] = pichash
+        holders: Dict[int, Tuple[Set[int], Set[int]]] = {pichash: (set(), set()) for pichash in pichashes}
+        if encoded_to_decoded:
+            # the ids rather than their number, as the two spellings of one value come back as two groups
+            pipeline = [
+                {"$match": {"_pichash": {"$in": sorted(encoded_to_decoded)}}},
+                {"$group": {"_id": "$_pichash", "families": {"$addToSet": "$family_id"}, "samples": {"$addToSet": "$sample_id"}}},
+            ]
+            for group in self._getDb().functions.aggregate(pipeline):
+                families, samples = holders[encoded_to_decoded[group["_id"]]]
+                families.update(group["families"])
+                samples.update(group["samples"])
+        return {pichash: {"families": len(families), "samples": len(samples)} for pichash, (families, samples) in holders.items()}
+
     def getMatchesForPicBlockHash(self, picblockhash: int) -> Set[Tuple[int, int, int, int]]:
         query = self._pichashLookupCondition("_picblockhashes.hash", picblockhash)
         result = self._getDb().functions.aggregate(

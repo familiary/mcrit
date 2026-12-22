@@ -236,6 +236,8 @@ class McritClient:
 
     # the most function ids one POST /functions is asked for; the server refuses more
     MAX_FUNCTION_IDS_PER_REQUEST: int = 10000
+    # QueryResource.MAX_PICHASHES
+    MAX_PICHASHES_PER_REQUEST: int = 1000
 
     def __init__(
         self,
@@ -969,6 +971,26 @@ class McritClient:
         if self.raw:
             return self._passthrough(response)
         return self._handle(response)
+
+    def getPicHashCounts(self, pichashes: List[int]) -> Optional[Dict[int, Dict[str, int]]]:
+        """POST /query/pichashes/summary: ``{"families": n, "samples": n}`` for each of the pichashes, keyed by pichash; None when the request fails.
+
+        The pichashes are asked for in chunks of MAX_PICHASHES_PER_REQUEST, the most the server answers at once, and a failed chunk fails the call; in raw mode all go in one request and its response is the answer.
+        """
+        if self.raw:
+            body = ",".join([f"{pichash:016x}" for pichash in pichashes])
+            raw_response = self._session.post(f"{self.mcrit_server}/query/pichashes/summary", data=body, headers=self.headers, timeout=self.timeout)
+            return self._passthrough(raw_response)
+        distinct = list(dict.fromkeys(pichashes))
+        result: Dict[int, Dict[str, int]] = {}
+        for chunk_start in range(0, len(distinct), self.MAX_PICHASHES_PER_REQUEST):
+            body = ",".join([f"{pichash:016x}" for pichash in distinct[chunk_start : chunk_start + self.MAX_PICHASHES_PER_REQUEST]])
+            response = self._session.post(f"{self.mcrit_server}/query/pichashes/summary", data=body, headers=self.headers, timeout=self.timeout)
+            data = self._handle(response)
+            if data is None:
+                return None
+            result.update({int(k, 16): v for k, v in data.items()})
+        return result
 
     def getMatchesForPicBlockHash(self, picblockhash: int, summary: bool = False) -> Optional[Any]:
         """GET /query/picblockhash/{picblockhash}[/summary]: the (family_id, sample_id, function_id, offset) tuples of the basic blocks with this picblockhash, or with ``summary`` the counts of families, samples and functions."""

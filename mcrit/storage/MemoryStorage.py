@@ -882,6 +882,13 @@ class MemoryStorage(StorageInterface):
             return set()
         return deepcopy(self._pichashes[pichash])
 
+    def getPicHashCounts(self, pichashes: List[int]) -> Dict[int, Dict[str, int]]:
+        counts = {}
+        for pichash in set(pichashes):
+            holders = self._pichashes.get(pichash, ())
+            counts[pichash] = {"families": len({family_id for family_id, _, _ in holders}), "samples": len({sample_id for _, sample_id, _ in holders})}
+        return counts
+
     def getMatchesForPicBlockHash(self, picblockhash: int) -> Set[Tuple[int, int, int, int]]:
         result = set()
         for function_id, function_entry in self._functions.items():
