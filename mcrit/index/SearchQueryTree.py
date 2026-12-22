@@ -1,4 +1,4 @@
-from typing import List, Literal, Optional, Union
+from typing import Any, List, Literal, Optional, Union
 
 
 ##### Defining all Node types #####
@@ -77,8 +77,34 @@ class SearchConditionNode(Node):
             operator_str = ":"
         return f"Condition('{self.field}' {operator_str} '{self.value}')"
 
+    # stored as 64 bit values without a sign
+    UNSIGNED_FIELDS = ("pichash", "offset", "base_addr")
+    INTEGER_FIELDS = UNSIGNED_FIELDS + ("binary_size", "bitness")
+    FLOAT_FIELDS = ("binweight",)
+    BOOLEAN_FIELDS = ("is_library", "sha256_verified")
+
     def isNumeric(self) -> bool:
-        return self.field in ("pichash", "offset") or self.field.endswith("_id") or "num_" in self.field
+        return self.field in self.INTEGER_FIELDS or self.field.endswith("_id") or "num_" in self.field
+
+    def comparedValue(self) -> Any:
+        """The value as the type the field is stored in, which is what the storages compare it with.
+
+        A query holds every value as text, and text equals no number and no boolean, so a field of
+        such a type that is not named above matches nothing. Raises ValueError for a value the
+        field cannot hold.
+        """
+        if self.isNumeric():
+            return self.numericValue()
+        if self.field in self.FLOAT_FIELDS and self.value is not None:
+            try:
+                return float(self.value)
+            except (TypeError, ValueError, OverflowError):
+                raise ValueError(f"The field '{self.field}' takes a number, not '{self.value}'.") from None
+        if self.field in self.BOOLEAN_FIELDS and isinstance(self.value, str):
+            if self.value.lower() not in ("true", "false"):
+                raise ValueError(f"The field '{self.field}' takes true or false, not '{self.value}'.")
+            return self.value.lower() == "true"
+        return self.value
 
     def numericValue(self) -> Optional[int]:
         """The value of a condition on a numeric field, as the storages compare it.
@@ -96,8 +122,7 @@ class SearchConditionNode(Node):
             value = self.value
         else:
             value = self._parsedNumber()
-        # a pichash and an offset are unsigned 64 bit values; everything else is a signed one
-        lowest, highest = (0, 2**64 - 1) if self.field in ("pichash", "offset") else (-(2**63), 2**63 - 1)
+        lowest, highest = (0, 2**64 - 1) if self.field in self.UNSIGNED_FIELDS else (-(2**63), 2**63 - 1)
         if not lowest <= value <= highest:
             raise ValueError(f"The field '{self.field}' takes a number from {lowest} to {highest}.")
         return value

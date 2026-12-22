@@ -27,6 +27,10 @@ reasoning is still at hand, rather than reconstructing it from the commit log at
   `/status` shows as `minhash_compatibility_by_architecture`. A value MCRIT does not know holds
   every architecture to it, as before. A test checks that the running smda still escapes those
   architectures as their 4.4.5 fingerprints say.
+- **Searches on `bitness`, `binary_size`, `base_addr`, `binweight`, `is_library` and
+  `sha256_verified` find samples, and `is_library` finds families (#357).** The text of the query was
+  compared with a number or a boolean, so they matched nothing. A value such a field cannot hold is
+  now answered with a 400.
 
 ## [1.18.0] - 2026-12-16
 

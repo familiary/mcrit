@@ -97,7 +97,6 @@ class MemorySearchTranspiler(BaseVisitor):
         }
         # NOTE: the substring operators "?" / "!?" are handled by the early return below
         # and deliberately have no entry here.
-        value = node.value
         if node.operator.endswith("?"):
             regex = re.compile(re.escape(node.value), re.IGNORECASE)
             inverse = node.operator == "!?"
@@ -120,7 +119,7 @@ class MemorySearchTranspiler(BaseVisitor):
 
             return check_regex
 
-        compared: Any = node.numericValue() if node.isNumeric() else value
+        compared: Any = node.comparedValue()
 
         chosen_operator = string_to_operator[node.operator]
         is_ordering = node.operator in ("<", "<=", ">", ">=")
