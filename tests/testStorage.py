@@ -1344,6 +1344,29 @@ class MemoryStorageTest(_MemoryStorageFixture, TestCase):
         self.assertEqual([sample_entry.family_id], list(self.storage.findFamilyByString(SearchQueryParser().parse("actors:?apt-z"), cursor=family_cursor)))
         self.assertNotIn(sample_entry.family_id, self.storage.findFamilyByString(SearchQueryParser().parse("actors:!?apt-z"), cursor=family_cursor))
 
+    def testFunctionLabelsOfAKernelSample(self):
+        """a submitted name becomes a label wherever its function sits; MongoDB stores an offset of
+        2**63 and above as a negative number, and the labels of such functions were dropped (#356)"""
+        for number, base in enumerate((0x10000, 0xFFFFF80000000000)):
+            with self.subTest(base=hex(base)):
+                with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "example_report.smda")) as fjson:
+                    report = SmdaReport.fromDict(json.load(fjson))
+                assert report is not None
+                report.sha256 = "%064x" % (0x356 + number)
+                expected = {}
+                for index, smda_function in enumerate(report.getFunctions()):
+                    assert smda_function.offset is not None
+                    smda_function.offset += base
+                    smda_function.function_name = f"KeName{index}"
+                    expected[smda_function.offset] = [("alice", f"KeName{index}")]
+                self.assertTrue(expected)
+                sample_entry = self.storage.addSmdaReport(report)
+                # a second submission adds no second label
+                for _ in range(2):
+                    self.storage.updateFunctionLabels(report, "alice")
+                    stored = self.storage.getFunctionsBySampleId(sample_entry.sample_id)
+                    self.assertEqual(expected, {entry.offset: [(label.username, label.function_label) for label in entry.function_labels] for entry in stored})
+
 
 class MemoryStorageInternalsTest(_MemoryStorageFixture, TestCase):
     """Implementation-specific checks that MongoDbStorageTest must not inherit."""
