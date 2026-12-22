@@ -92,6 +92,11 @@ def pichash_value_variants(value: int) -> List[str]:
     return sorted({hex(value), encode_pichash_value(value, padded=True)})
 
 
+# addresses, which are stored as signed 64 bit values: one of 2**63 and above wraps around to a
+# negative number, so MongoDB orders the upper half of the address space before the lower one (#361)
+ADDRESS_FIELDS = ("offset", "base_addr")
+
+
 class MongoSearchTranspiler(BaseVisitor):
     """
     Converts a tree to a MongoDB query.
@@ -145,6 +150,22 @@ class MongoSearchTranspiler(BaseVisitor):
             return {node.field: {"$nin": matching}}
         return {node.field: {"$in": matching}}
 
+    @staticmethod
+    def _address_range_condition(field: str, operator: str, value: int):
+        """A range over an address, which counts from 0 to 2**64 - 1 but is stored as a signed 64 bit
+        value: one of 2**63 and above is negative in the database (#361). The upper half therefore lies
+        below zero, in its own order, and a range that reaches across 2**63 is two ranges there."""
+        mongo_operator = {"<": "$lt", "<=": "$lte", ">": "$gt", ">=": "$gte"}[operator]
+        bound = {mongo_operator: encode_two_complement(value)}
+        is_upper_half = value >= 2**63
+        if operator in (">", ">="):
+            if is_upper_half:
+                return {field: {**bound, "$lt": 0}}
+            return {"$or": [{field: bound}, {field: {"$lt": 0}}]}
+        if is_upper_half:
+            return {"$or": [{field: {"$gte": 0}}, {field: bound}]}
+        return {field: {"$gte": 0, **bound}}
+
     def visitSearchConditionNode(self, node: SearchConditionNode):
         condition_from_known_values = self._substring_condition_from_known_values(node)
         if condition_from_known_values is not None:
@@ -165,12 +186,9 @@ class MongoSearchTranspiler(BaseVisitor):
             value = re.compile(re.escape(node.value), re.IGNORECASE)
         else:
             value = node.comparedValue()
-            # addresses are stored as signed 64 bit values, one of 2**63 and above wrapped around
-            if node.field in ("offset", "base_addr") and value is not None and value >= 2**63:
-                if isinstance(node.value, str) and node.operator in ("<", "<=", ">", ">="):
-                    # wrapped, it would compare below every other offset; a search cursor's own
-                    # conditions follow that order, which is the order MongoDB sorts offsets in
-                    raise ValueError(f"Range operators on '{node.field}' are only supported below 2**63.")
+            if node.field in ADDRESS_FIELDS and value is not None:
+                if node.operator in ("<", "<=", ">", ">="):
+                    return self._address_range_condition(node.field, node.operator, value)
                 value = encode_two_complement(value)
         if node.field != "pichash" and isinstance(value, int) and not isinstance(value, bool) and not -(2**63) <= value < 2**63:
             # a search cursor may carry up to 2**64 for an offset, and that much reaches a text field's
@@ -4610,6 +4628,39 @@ class MongoDbStorage(StorageInterface):
         sort_list = [(self._SORT_FIELD_TO_STORED.get(key, key), 1 if direction ^ is_backward_search else -1) for key, direction in full_cursor.sort_by_list]
         return sort_list
 
+    def _findSorted(self, collection, query, full_cursor: Optional[FullSearchCursor], max_num_results: int):
+        """The documents of a search in the cursor's sort order, at most max_num_results of them.
+
+        A sort by an address takes two queries. MongoDB holds an address of 2**63 and above as a
+        negative number and so sorts kernel space first, while the address counts as unsigned (#361).
+        Each half of the address space is in order by itself, so the halves are read one after the
+        other, each along the index of the sort, and the second only if the first left room on the
+        page. A document without the address sorts with the lower half, ahead of its numbers.
+        """
+        sort_list = self._get_sort_list_from_cursor(full_cursor)
+        max_time_ms = self._getSearchMaxTimeMS()
+        if full_cursor is None or not full_cursor.sort_fields or full_cursor.sort_fields[0] not in ADDRESS_FIELDS:
+            yield from collection.find(query, {"_id": 0}, sort=sort_list, limit=max_num_results, max_time_ms=max_time_ms)
+            return
+        field = full_cursor.sort_fields[0]
+        is_ascending = sort_list[0][1] == 1
+        lower_half, upper_half = {field: {"$not": {"$lt": 0}}}, {field: {"$lt": 0}}
+        halves = [lower_half, upper_half] if is_ascending else [upper_half, lower_half]
+        if not full_cursor.is_initial_cursor:
+            # the page continues in the half its cursor lies in, the other one is behind it
+            value = full_cursor.record_values[0]
+            is_in_upper_half = isinstance(value, int) and not isinstance(value, bool) and value >= 2**63
+            if is_in_upper_half == is_ascending:
+                halves = halves[1:]
+        num_found = 0
+        for half in halves:
+            remaining = max_num_results - num_found if max_num_results else 0
+            if max_num_results and remaining <= 0:
+                return
+            for document in collection.find({"$and": [query, half]}, {"_id": 0}, sort=sort_list, limit=remaining, max_time_ms=max_time_ms):
+                num_found += 1
+                yield document
+
     def _getDistinctValues(self, collection: str, field: str) -> Optional[List[Any]]:
         """All distinct values of the field, or None when there are more than _DISTINCT_VALUES_CAP
         of them, they exceed _DISTINCT_VALUES_MAX_BYTES in total or the scan runs out of the search time
@@ -4707,8 +4758,7 @@ class MongoDbStorage(StorageInterface):
             ]
             conditional_field = ("sha256", lambda search_term: len(search_term) >= 3)
             query = self._get_search_query(search_fields, search_tree, cursor, conditional_search_fields=[conditional_field])
-            sort_list = self._get_sort_list_from_cursor(cursor)
-            for sample_document in self._getDb().samples.find(query, {"_id": 0}, sort=sort_list, limit=max_num_results, max_time_ms=self._getSearchMaxTimeMS()):
+            for sample_document in self._findSorted(self._getDb().samples, query, cursor, max_num_results):
                 entry = SampleEntry.fromDict(sample_document)
                 result_dict[entry.sample_id] = entry
         return result_dict
@@ -4719,8 +4769,7 @@ class MongoDbStorage(StorageInterface):
             # TODO also search through function labels once we have implemented them
             search_fields = ["function_name"]
             query = self._get_search_query(search_fields, search_tree, cursor, distinct_fields={"function_name": "functions"})
-            sort_list = self._get_sort_list_from_cursor(cursor)
-            for function_document in self._getDb().functions.find(query, {"_id": 0}, sort=sort_list, limit=max_num_results, max_time_ms=self._getSearchMaxTimeMS()):
+            for function_document in self._findSorted(self._getDb().functions, query, cursor, max_num_results):
                 self._decodeFunction(function_document)
                 entry = FunctionEntry.fromDict(function_document)
                 result_dict[entry.function_id] = entry
