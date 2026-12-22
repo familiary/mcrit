@@ -20,12 +20,13 @@ lint: ruff-check
 format: ruff-format
 typecheck:
 	$(PYTHON) -m ty check
+# loadfile: the classes of a test file share a database, so one worker runs them all
 test:
-	$(PYTHON) -m pytest
+	$(PYTHON) -m pytest -n auto --dist loadfile
 test-nomongo:
-	$(PYTHON) -m pytest -m 'not mongo'
+	$(PYTHON) -m pytest -n auto --dist loadfile -m 'not mongo'
 test-nosleep:
-	$(PYTHON) -m pytest -m 'not sleep'
+	$(PYTHON) -m pytest -n auto --dist loadfile -m 'not sleep'
 test-coverage:
 	$(PYTHON) -m pytest --cov=mcrit --cov-report html:./coverage-html
 clean:

@@ -15,6 +15,13 @@ reasoning is still at hand, rather than reconstructing it from the commit log at
 
 ## [Unreleased]
 
+### Changed
+
+- **The tests run on every core, in CI and with `make test`.** The `dev` extra installs pytest-xdist
+  for it. The integration job is split over two runners, keeps MongoDB's data in memory and no
+  longer repeats the 1,012 tests the unit job runs on the same Python. The time limits of the jobs
+  are now meant as a budget: 10 minutes each.
+
 ### Fixed
 
 - **Minhashes and pichashes are stale by their own architecture's escaping (#345).** smda declares
