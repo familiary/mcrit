@@ -108,6 +108,32 @@ class MemoryImportSampleIdentityTest(unittest.TestCase):
         self.assertIsNone(self.storage.getSampleBySha256("ab" * 32))
         self.assertIsNone(self.storage.getSampleBySha256("cd" * 32))
 
+    def test_an_import_brings_back_no_family_renamed_since(self):
+        """an older export, all of its samples known here, used to leave the old name behind without a sample (#396)"""
+        self.assertTrue(self.storage.modifyFamily(self.other.family_id, {"family_name": "renamed"}))
+        self.assertTrue(self.storage.modifySample(self.other.sample_id, {"family_name": "renamed"}))
+        self.export["family_mapping"] = {str(self.other.family_id): "old name"}
+        self.export["family_actors"] = {str(self.other.family_id): ["APT0"]}
+        families = self.storage.getFamilyIds()
+        report = self.index.addImportData(self.export)
+        self.assertEqual((0, 1, 0, 1), tuple(report[f"num_{kind}"] for kind in ("samples_imported", "samples_skipped", "families_imported", "families_skipped")))
+        self.assertIsNone(self.storage.getFamilyId("old name"))
+        self.assertEqual(families, self.storage.getFamilyIds())
+
+    def test_a_generated_name_is_no_label(self):
+        """as for a submitted report (#397)"""
+        ((sha256, functions),) = self.export["function_entries"].items()
+        generated, named = list(functions.values())[:2]
+        generated.update(function_name="sub_401000", function_labels=[])
+        named.update(function_name="decrypt_config", function_labels=[])
+        self.storage.deleteSample(self.other.sample_id)
+        self.assertEqual(1, self.index.addImportData(self.export)["num_samples_imported"])
+        imported = self.storage.getSampleBySha256(sha256)
+        assert imported is not None
+        labels = {entry.function_name: [label.function_label for label in entry.function_labels] for entry in self.storage.getFunctionsBySampleId(imported.sample_id) or []}
+        self.assertEqual([], labels["sub_401000"])
+        self.assertEqual(["decrypt_config"], labels["decrypt_config"])
+
     def test_a_sample_added_meanwhile_keeps_its_own_functions(self):
         """two imports of one export: both pass the key check before either has added the sample"""
         target = MinHashIndex(storage_config(None if self.mongo_db_name is None else self.mongo_db_name + "_target"))
