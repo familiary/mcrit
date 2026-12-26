@@ -163,16 +163,16 @@ class MongoSearchTranspiler(BaseVisitor):
         value = node.value
         if node.operator.endswith("?"):
             value = re.compile(re.escape(node.value), re.IGNORECASE)
-        elif node.isNumeric():
-            value = node.numericValue()
-            # offsets are stored as signed 64 bit values, an offset of 2**63 and above wrapped around
-            if node.field == "offset" and value is not None and value >= 2**63:
+        else:
+            value = node.comparedValue()
+            # addresses are stored as signed 64 bit values, one of 2**63 and above wrapped around
+            if node.field in ("offset", "base_addr") and value is not None and value >= 2**63:
                 if isinstance(node.value, str) and node.operator in ("<", "<=", ">", ">="):
                     # wrapped, it would compare below every other offset; a search cursor's own
                     # conditions follow that order, which is the order MongoDB sorts offsets in
-                    raise ValueError("Range operators on 'offset' are only supported below 2**63.")
+                    raise ValueError(f"Range operators on '{node.field}' are only supported below 2**63.")
                 value = encode_two_complement(value)
-        elif isinstance(value, int) and not isinstance(value, bool) and not -(2**63) <= value < 2**63:
+        if node.field != "pichash" and isinstance(value, int) and not isinstance(value, bool) and not -(2**63) <= value < 2**63:
             # a search cursor may carry up to 2**64 for an offset, and that much reaches a text field's
             # condition too when a client crafts one; pymongo would raise OverflowError, a 500
             raise ValueError(f"The value for '{node.field}' does not fit into 64 bits.")
@@ -205,6 +205,19 @@ class MongoSearchTranspiler(BaseVisitor):
             else:
                 condition = {"_pichash": {"$nin": pichash_value_variants(value)}}
         return condition
+
+
+class FamilyLibraryResolver(BaseVisitor):
+    """
+    Rewrites a condition on a family's is_library, which FamilyEntry derives and no family document
+    holds, to one on the num_library_samples it is derived from.
+    """
+
+    def visitSearchConditionNode(self, node: SearchConditionNode):
+        if node.field != "is_library" or node.operator not in ("", "=", "!="):
+            return node
+        is_library = node.comparedValue() == (node.operator != "!=")
+        return SearchConditionNode("num_library_samples", ">" if is_library else "=", "0")
 
 
 def _hasSubstringCondition(tree: NodeType, field: str) -> bool:
@@ -4676,7 +4689,7 @@ class MongoDbStorage(StorageInterface):
         result_dict = {}
         with self._searchTimeLimit():
             search_fields = ["family_name"]
-            query = self._get_search_query(search_fields, search_tree, cursor)
+            query = self._get_search_query(search_fields, FamilyLibraryResolver().visit(search_tree), cursor)
             sort_list = self._get_sort_list_from_cursor(cursor)
             for family_document in self._getDb().families.find(query, {"_id": 0}, sort=sort_list, limit=max_num_results, max_time_ms=self._getSearchMaxTimeMS()):
                 entry = FamilyEntry.fromDict(family_document)
