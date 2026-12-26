@@ -245,6 +245,43 @@ class MinHashingTestSuite(unittest.TestCase):
         assert len(matching_result.function_matches) == 719
         assert len(matching_result.filtered_function_matches) == 719
 
+    def testFiltersDoNotMakeAFunctionUnique(self):
+        """a function is unique if all its matches are with one family. Counting only the families
+        other filters left made a function unique whose remaining families were merely hidden,
+        e.g. the PIC matches, which are the strongest evidence that it is shared"""
+        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "example_matching_report.json")) as fjson:
+            match_json = json.load(fjson)
+        reference = MatchingResult.fromDict(match_json)
+        families = {}
+        for match in reference.function_matches:
+            families.setdefault(match.function_id, set()).add(match.matched_family_id)
+        unique_ids = {function_id for function_id, family_ids in families.items() if len(family_ids) == 1}
+        shared_family_id = next(family_id for family_ids in families.values() if len(family_ids) > 1 for family_id in family_ids)
+
+        reference.setFilterValues({"filter_func_unique": True})
+        reference.applyFilterValues()
+        self.assertEqual(unique_ids, {match.function_id for match in reference.filtered_function_matches})
+
+        hidden_by_a_filter = 0
+        for filter_values in ({"filter_exclude_pic": True}, {"filter_function_min_score": 90}, {"filter_function_max_score": 90}, {}):
+            for unique_only in (False, True):
+                with self.subTest(filter_values=filter_values, unique_only=unique_only):
+                    result = MatchingResult.fromDict(match_json)
+                    if not filter_values:
+                        # the page for one family shows only its matches
+                        result.filterToFamilyId(shared_family_id)
+                    result.setFilterValues({**filter_values, "filter_func_unique": unique_only})
+                    result.applyFilterValues()
+                    aggregated = result.getAggregatedFunctionMatches()
+                    self.assertTrue(aggregated)
+                    for entry in aggregated:
+                        self.assertEqual(entry["function_id"] in unique_ids, entry["is_family_unique"])
+                        self.assertTrue(entry["is_family_unique"] or not unique_only)
+                        # the counts stay those of the matches shown
+                        self.assertEqual(len(entry["family_ids_matched"]), entry["num_families_matched"])
+                        hidden_by_a_filter += entry["num_families_matched"] == 1 and not entry["is_family_unique"]
+        self.assertGreater(hidden_by_a_filter, 0, "no filter hid a family, so this proves nothing")
+
     def testMatchingResultRoundTripsThroughItsWireFormat(self):
         """toDict must hand back the shape the matchers produce and fromDict reads: a list of
         per-function summaries. It used to emit a dict keyed by function_id, which fromDict could
