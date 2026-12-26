@@ -730,9 +730,9 @@ class MemoryStorage(StorageInterface):
 
     def importFunctionEntry(self, function_entry: "FunctionEntry") -> Optional["FunctionEntry"]:
         function_entry.function_id = self._useCounter("functions")
-        if function_entry.function_name and len(function_entry.function_labels) == 0:
-            new_function_entry_label = FunctionLabelEntry(function_entry.function_name, "mcrit-import")
-            function_entry.function_labels.append(new_function_entry_label)
+        label = FunctionLabelEntry.labelFromReport(function_entry.function_name)
+        if label is not None and len(function_entry.function_labels) == 0:
+            function_entry.function_labels.append(FunctionLabelEntry(label, "mcrit-import"))
         # counted before it is stored, as in importFunctionEntries
         self._updateFamilyStats(function_entry.family_id, 0, 1, 0)
         # add function to regular storage
@@ -749,9 +749,9 @@ class MemoryStorage(StorageInterface):
     def importFunctionEntries(self, function_entries: List["FunctionEntry"]) -> Optional[List["FunctionEntry"]]:
         for function_entry in function_entries:
             function_entry.function_id = self._useCounter("functions")
-            if function_entry.function_name and len(function_entry.function_labels) == 0:
-                new_function_entry_label = FunctionLabelEntry(function_entry.function_name, "mcrit-import")
-                function_entry.function_labels.append(new_function_entry_label)
+            label = FunctionLabelEntry.labelFromReport(function_entry.function_name)
+            if label is not None and len(function_entry.function_labels) == 0:
+                function_entry.function_labels.append(FunctionLabelEntry(label, "mcrit-import"))
             # counted before it is stored, so that discardImportedSample, which takes off the functions
             # it finds stored, never takes off one its family did not count
             self._updateFamilyStats(function_entry.family_id, 0, 1, 0)

@@ -687,6 +687,15 @@ class MinHashIndex(QueueRemoteCaller(Worker)):
                 except Exception:
                     LOGGER.exception("Could not remove family %d of the failed import.", family_id)
             raise
+        # a family none of whose samples was new here stays out: an export from before a rename would
+        # bring the old name back, without a sample (#396)
+        for family_id in created_family_ids:
+            try:
+                if storage.discardImportedFamily(family_id):
+                    import_report["num_families_imported"] -= 1
+                    import_report["num_families_skipped"] += 1
+            except Exception:
+                LOGGER.exception("Could not remove family %d, which the import left without samples.", family_id)
         # actors of imported families are merged into what this instance already knows (#57), once the
         # import is complete: they are metadata on top of it, so one that cannot be stored is logged and
         # the import still succeeds - a failure here neither undoes it nor leaves it half done

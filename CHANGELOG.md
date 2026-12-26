@@ -31,6 +31,11 @@ stored differently: no migration, and going back to 1.18.0 is a plain downgrade.
 
 ### Fixed
 
+- **An import leaves no family without samples behind (#396).** An export from before a family was
+  renamed brought the old name back, even when all of its samples were skipped as present.
+  `num_families_imported` counts only the families that stay.
+- **An import no longer labels functions with names like `sub_401000` (#397).** Names a disassembler
+  makes up give no label, as in a submitted report. Labels imported that way before stay.
 - **Minhashes and pichashes are stale by their own architecture's escaping (#345).** smda declares
   one `ESCAPER_DOWNWARD_COMPATIBILITY` for all escapers, and 5.0.2 raised it from 4.4.5 for an ARM
   change alone, so under smda 5.0.2 or newer every sample an older smda hashed counted as stale:
