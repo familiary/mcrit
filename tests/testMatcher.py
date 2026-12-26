@@ -829,6 +829,28 @@ class PairBudgetBatchingTestSuite(unittest.TestCase):
             self.assertLessEqual(max(batches), batch_size, f"batch size {batch_size} stopped bounding the batch")
 
 
+class WorkpackTestSuite(unittest.TestCase):
+    """The pair-by-pair scoring reports one step per work pack, against a total counted up front."""
+
+    def testCountedPacksAreTheYieldedOnes(self):
+        cache = SimpleNamespace(getMinHashByFunctionId=lambda function_id: b"x", getSampleIdByFunctionId=lambda function_id: 1)
+        minhash_config = SimpleNamespace(MINHASH_MATCHING_CANDIDATE_WORKPACK_SIZE=3)
+        stub = cast(MatcherInterface, SimpleNamespace(_worker=SimpleNamespace(config=SimpleNamespace(MINHASH_CONFIG=minhash_config))))
+        for candidate_groups, expected in (
+            ({}, []),
+            ({0: {1, 2, 3}}, [3]),
+            ({0: {1, 2, 3, 4}}, [3, 1]),
+            ({0: set(range(1, 9))}, [3, 3, 2]),
+            # a function is a candidate of itself, but is not compared with itself
+            ({0: {0}}, []),
+            ({0: {0, 1, 2}, 1: {0, 1}}, [3]),
+        ):
+            with self.subTest(candidate_groups=candidate_groups):
+                packs = [len(pack) for pack in MatcherInterface._unrollGroupsAsPackedTuples(stub, cast(Any, cache), candidate_groups)]
+                self.assertEqual(expected, packs)
+                self.assertEqual(len(packs), MatcherInterface._countPackedTuples(stub, candidate_groups))
+
+
 class PicHashCopiesTestSuite(unittest.TestCase):
     """Copies of one function share a PicHash. Pairing each own copy with each copy of a sample made
     m copies matched against n copies in one sample m*n entries, and m*(m-1) self matches -

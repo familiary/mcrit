@@ -41,6 +41,18 @@ stored differently: no migration, and going back to 1.18.0 is a plain downgrade.
   `/status` shows as `minhash_compatibility_by_architecture`. A value MCRIT does not know holds
   every architecture to it, as before. A test checks that the running smda still escapes those
   architectures as their 4.4.5 fingerprints say.
+- **The family and sample count filters count all matches of a function (#373).** A library minimum
+  score hid library matches before they were counted, so a function shared by two families passed
+  as having one. Such functions are now filtered out, or kept by a minimum number of samples.
+- **Link hunt clusters keep the strongest link of each function (#374).** With "strongest per
+  family" off they kept the weakest one. Cluster scores can rise.
+- **Filtering a matching result by function offset 0 works (#375).** It used to show every
+  function.
+- **`MatchingResult.toDict()` keeps which samples are libraries (#376).** A result that was saved
+  and loaded again lost its library samples and counted 0 libraries.
+- **Small matching slips in YARA comments, CFG colours and job progress (#377).** The coverage
+  comment of a YARA block divides by the number of input samples. Similar blocks are coloured also
+  when the two functions overlap in address, and matching progress reaches its total.
 
 ## [1.18.0] - 2026-12-16
 

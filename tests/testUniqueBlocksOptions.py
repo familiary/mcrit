@@ -287,6 +287,20 @@ class SelectBlockCoverTest(unittest.TestCase):
         self.assertEqual([1], selectBlockCover(blocks, [1, 2], 1, demoted={1})[0])
 
 
+class RenderRuleTest(unittest.TestCase):
+    def test_a_blocks_coverage_is_of_all_input_samples(self):
+        """not of those that reached required_per_sample blocks, which can be fewer than hold the block"""
+        unique_blocks = {"0xaa": {**block(DISTINCT, "b8efbeadde"), "samples": [1, 2, 3]}, "0xbb": {**block(LOCALS, "8b45fc"), "samples": [1, 2]}}
+        result = UniqueBlocksResult.fromDict({"statistics": {"num_samples": 3, "by_sample_id": {"1": {}, "2": {}, "3": {}}}, "unique_blocks": unique_blocks, "yara_rule": []})
+        for required_per_sample, covered in ((10, 0), (2, 2), (1, 3)):
+            with self.subTest(required_per_sample=required_per_sample):
+                rule = result.generateYaraRule(required_per_sample=required_per_sample)
+                self.assertIn(f"covering {covered}/3 input sample(s)", rule)
+                self.assertIn("0xaa - coverage: 3/3 samples", rule)
+                if required_per_sample > 1:
+                    self.assertIn("0xbb - coverage: 2/3 samples", rule)
+
+
 class UniqueBlocksProgressTest(unittest.TestCase):
     def test_steps_that_complete_no_unit_poll_for_termination(self):
         reporter = RecordingReporter()

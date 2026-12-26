@@ -65,6 +65,7 @@ class MatchedSampleEntry:
             "sample_id": self.sample_id,
             "num_bytes": self.num_bytes,
             "num_functions": self.num_functions,
+            "is_library": self.is_library,
             "matched": {
                 "functions": {
                     "minhashes": self.matched_functions_minhash,

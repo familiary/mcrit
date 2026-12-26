@@ -174,15 +174,17 @@ class FunctionCfgMatcher:
                 if distance < 4:
                     by_score[distance].append((block_a, block_b))
                     # print(f"0x{block_a:x} 0x{block_b:x}: {symbols_a} || {symbols_b} - {distance}")
-        used_blocks = set()
+        # per function, as the offsets of the two may overlap
+        used_blocks_a = set()
+        used_blocks_b = set()
         for score, pairs in by_score.items():
             for pair in pairs:
                 block_a, block_b = pair
-                if block_a not in used_blocks and block_b not in used_blocks:
+                if block_a not in used_blocks_a and block_b not in used_blocks_b:
                     node_colors["a"][f"Node0x{block_a:x}"] = score
                     node_colors["b"][f"Node0x{block_b:x}"] = score
-                    used_blocks.add(block_a)
-                    used_blocks.add(block_b)
+                    used_blocks_a.add(block_a)
+                    used_blocks_b.add(block_b)
         node_colors["a"] = {k: self.match_colors[v] for k, v in node_colors["a"].items()}
         node_colors["b"] = {k: self.match_colors[v] for k, v in node_colors["b"].items()}
         return node_colors
