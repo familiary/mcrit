@@ -19,6 +19,7 @@ import pytest
 from smda.common.SmdaReport import SmdaReport
 
 from mcrit.index.MinHashIndex import MinHashIndex
+from mcrit.storage.FunctionLabelEntry import FunctionLabelEntry
 
 from .context import config
 from .testExportImportRoundTrip import mongo_config
@@ -36,6 +37,17 @@ def load_report(name="example_report.smda", family=None):
     if family is not None:
         report.family = family
     return report
+
+
+class LabelFromReportTest(unittest.TestCase):
+    def test_only_a_name_smda_generated_gives_no_label(self):
+        # "de", "add" and "f" are valid hex, but the names go on after them
+        for name in ("sub_decode_config", "sub_add_user", "sub_free", "sub_main"):
+            for checked in (False, True):
+                self.assertEqual(name, FunctionLabelEntry.labelFromReport(name, checked=checked))
+        for name in ("sub_401000", "sub_de", "sub_FFFFFFFF80001000", " sub_401000", "sub_401000 "):
+            for checked in (False, True):
+                self.assertIsNone(FunctionLabelEntry.labelFromReport(name, checked=checked), (name, checked))
 
 
 class IngestWriteOrderMixin(unittest.TestCase):

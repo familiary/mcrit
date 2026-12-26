@@ -1877,6 +1877,9 @@ class MongoDbStorage(StorageInterface):
         family_entry = self.getFamily(family_id)
         if family_entry is None:
             return False
+        if family_id == 0 and keep_samples:
+            # the samples kept go to family 0, where these are already
+            return True
         sample_entries = self.getSamplesByFamilyId(family_id) or []
         if keep_samples:
             self._getDb().samples.update_many({"family_id": family_id}, {"$set": {"family_id": 0, "family": ""}})
@@ -3963,13 +3966,15 @@ class MongoDbStorage(StorageInterface):
         and removes the documents that reach 0 afterwards (_removeSampleFromPicHashCounts), so a
         `df <= 0` document is a hash no function holds any more - in between, or for good when
         the delete died between the two steps. Otherwise the count falls back to the grouping.
+        Neither counts 0, which is what a function without a PicHash is stored with (isPicHash).
         """
+        no_pichash = [None, *pichash_value_variants(0)]
         if self.isPicHashCountIndexComplete():
-            return self._getDb()[self._PICHASH_COUNT_COLLECTION].count_documents({"df": {"$gt": 0}})
+            return self._getDb()[self._PICHASH_COUNT_COLLECTION].count_documents({"_pichash": {"$nin": no_pichash}, "df": {"$gt": 0}})
         # a collection with unique pic hashes will easily exceed 16M, hence the $count rather than
         # a list of groups; a function without a pichash is not a hash, as in the count index
         num_unique_pichashes = 0
-        pipeline = [{"$match": {"_pichash": {"$ne": None}}}, {"$group": {"_id": "$_pichash"}}, {"$count": "Total"}]
+        pipeline = [{"$match": {"_pichash": {"$nin": no_pichash}}}, {"$group": {"_id": "$_pichash"}}, {"$count": "Total"}]
         for result in self._getDb().functions.aggregate(pipeline, allowDiskUse=True):
             num_unique_pichashes = result["Total"]
         return num_unique_pichashes

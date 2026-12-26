@@ -533,6 +533,20 @@ class MemoryStorageTest(_MemoryStorageFixture, TestCase):
             self.assertEqual(counts, self._storedFamilyCounts(family_id))
         self.assertEqual(family_2, self.storage.getSampleById(sample_b.sample_id).family_id)
 
+    def testDeletingFamilyZeroButKeepingItsSamplesChangesNothing(self):
+        # family 0 is where kept samples go, so its own stay as they are, and so do its counters
+        self.storage.clearStorage()
+        report_a, _ = self._twoReports(family="")
+        sample_a = self.storage.addSmdaReport(report_a)
+        assert sample_a is not None
+        self.assertEqual(0, sample_a.family_id)
+        counts_before = self._storedFamilyCounts(0)
+        self.assertEqual({"num_samples": 1, "num_functions": 10, "num_library_samples": 0}, counts_before)
+        self.assertTrue(self.storage.deleteFamily(0, keep_samples=True))
+        self.assertEqual(0, self.storage.getSampleById(sample_a.sample_id).family_id)
+        self.assertEqual(counts_before, self._storedFamilyCounts(0))
+        self.assertEqual(1, self.storage.getStats()["num_samples"])
+
     def testRenamingAFamilyReindexesEachFunctionUnderItsOwnSample(self):
         # MemoryStorage re-keyed the moved functions with whichever sample its loop over all samples
         # had ended on, so renaming a family whose samples were not the last ones stored raised KeyError
@@ -554,6 +568,32 @@ class MemoryStorageTest(_MemoryStorageFixture, TestCase):
             self.assertIn((family_1a, sample_a.sample_id, function_entry.function_id), pichash_matches)
             self.assertNotIn((family_1, sample_a.sample_id, function_entry.function_id), pichash_matches)
             self.assertEqual({family_1a, family_2}, {family_id for family_id, _, _ in pichash_matches})
+
+    def testUnflaggingAFamilyAsLibraryCountsNoLibrarySamples(self):
+        self.storage.clearStorage()
+        sample_a, _ = self._addTwoSamples()
+        family_id = self.storage.getSampleById(sample_a).family_id
+        self.assertTrue(self.storage.modifyFamily(family_id, {"is_library": True}))
+        self.assertEqual(self.storage.getFamily(family_id).num_samples, self._storedFamilyCounts(family_id)["num_library_samples"])
+        self.assertTrue(self.storage.modifyFamily(family_id, {"is_library": False}))
+        self.assertFalse(self.storage.getSampleById(sample_a).is_library)
+        self.assertEqual(0, self._storedFamilyCounts(family_id)["num_library_samples"])
+        self.assertEqual(self._actualFamilyCounts(family_id), self._storedFamilyCounts(family_id))
+
+    def testSamplesKeptFromADeletedFamilyMatchAsFamilyZero(self):
+        self.storage.clearStorage()
+        report_a, report_b = self._twoReports()
+        report_b.family = "family_2"
+        sample_a = self.storage.addSmdaReport(report_a)
+        sample_b = self.storage.addSmdaReport(report_b)
+        assert sample_a is not None and sample_b is not None
+        self.assertTrue(self.storage.deleteFamily(sample_a.family_id, keep_samples=True))
+        for function_entry in self.storage.getFunctionsBySampleId(sample_a.sample_id) or []:
+            pichash_matches = self.storage.getMatchesForPicHash(function_entry.pichash)
+            self.assertIn((0, sample_a.sample_id, function_entry.function_id), pichash_matches)
+            self.assertEqual({0, sample_b.family_id}, {family_id for family_id, _, _ in pichash_matches})
+        self.assertTrue(self.storage.deleteSample(sample_a.sample_id))
+        self.assertEqual(self._actualFamilyCounts(0), self._storedFamilyCounts(0))
 
     def testRecomputeFamilyStatsCorrectsDriftedCounters(self):
         self.storage.clearStorage()
@@ -1278,6 +1318,27 @@ class MemoryStorageTest(_MemoryStorageFixture, TestCase):
         self.assertEqual(payload, self.storage.getSampleBinary(sample_a))
         self.storage.deleteSample(sample_a)
         self.assertEqual(payload, self.storage.getSampleBinary(sample_b), "the restored binary still lists both samples")
+
+    def testASampleAddedAfterRestoringTheContentOverwritesNothing(self):
+        if self._storage_config.STORAGE_METHOD != StorageFactory.STORAGE_METHOD_MEMORY:
+            self.skipTest("content round trip is MemoryStorage's persistence")
+        self.storage.clearStorage()
+        report_a, report_b = self._twoReports()
+        report_b.family = "family_2"
+        sample_a = self.storage.addSmdaReport(report_a)
+        assert sample_a is not None
+        function_ids = self.storage.getFunctionIdsBySampleId(sample_a.sample_id)
+        content = json.loads(json.dumps(self.storage.getContent()))
+        self.storage.clearStorage()
+        self.storage.setContent(content)
+        sample_b = self.storage.addSmdaReport(report_b)
+        assert sample_b is not None
+        self.assertEqual(sample_a.sample_id + 1, sample_b.sample_id)
+        self.assertEqual(sample_a.family_id + 1, sample_b.family_id)
+        self.assertEqual("family_1", self.storage.getFamily(sample_a.family_id).family_name)
+        self.assertEqual(report_a.sha256, self.storage.getSampleById(sample_a.sample_id).sha256)
+        self.assertEqual(function_ids, self.storage.getFunctionIdsBySampleId(sample_a.sample_id))
+        self.assertEqual(2 * len(function_ids), self.storage.getStats()["num_functions"])
 
     def testContentSavedBeforeBinariesWereKeptLoads(self):
         if self._storage_config.STORAGE_METHOD != StorageFactory.STORAGE_METHOD_MEMORY:

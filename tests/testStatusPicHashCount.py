@@ -113,6 +113,22 @@ class StatusPicHashCountTest(TestCase):
         self.storage._getDb().functions.insert_one({"function_id": 10**9, "sample_id": self.sample_ids[0], "family_id": 0})
         self._assertCounted()
 
+    def testAPicHashOfZeroIsNoHash(self):
+        """A function without a PicHash is stored with 0, on an instance not yet padded in either spelling."""
+        expected = self.storage.getStats()["num_pichashes"]
+        settings = self.storage._getDb().settings
+        for padded, spellings in ((True, ["0x" + "0" * 16]), (False, ["0x0"]), (False, ["0x0", "0x" + "0" * 16])):
+            with self.subTest(padded=padded, spellings=spellings):
+                settings.update_one({}, {"$set": {"pichash_padded": padded}})
+                self.storage._pichash_padded = None
+                self.storage._getDb().functions.delete_many({"function_id": {"$gte": 10**9}})
+                self.storage._getDb().functions.insert_many(
+                    [{"function_id": 10**9 + index, "sample_id": self.sample_ids[0], "family_id": 0, "_pichash": spelling} for index, spelling in enumerate(spellings)]
+                )
+                self.storage.rebuildPicHashCountIndex()
+                self.assertEqual(expected, self.storage.getStats()["num_pichashes"], "from the count index")
+                self.assertEqual(expected, self._grouped(), "from the functions")
+
     def testWithoutPicHashNothingIsCounted(self):
         self.assertIsNone(self.storage.getStats(with_pichash=False)["num_pichashes"])
 
