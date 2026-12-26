@@ -1983,9 +1983,7 @@ class MongoDbStorage(StorageInterface):
         for smda_function in smda_report.getFunctions():
             label = FunctionLabelEntry.labelFromReport(smda_function.function_name, checked=checked)
             if label is not None and smda_function.offset is not None:
-                # use two-complement to convert unit64 to int64 and vice versa
-                offset = encode_two_complement(smda_function.offset)
-                submitted_labels[offset] = label
+                submitted_labels[smda_function.offset] = label
         # get the respective FunctionEntries and check if the label is novel
         sample_function_entries = {entry.offset: entry for entry in self.getFunctionsBySampleId(sample_entry.sample_id) or []}
         label_updates = []

@@ -41,6 +41,9 @@ stored differently: no migration, and going back to 1.18.0 is a plain downgrade.
   `/status` shows as `minhash_compatibility_by_architecture`. A value MCRIT does not know holds
   every architecture to it, as before. A test checks that the running smda still escapes those
   architectures as their 4.4.5 fingerprints say.
+- **Functions at 2^63 and above get their labels again on MongoDB (#356).** The names in a submitted
+  report were compared with offsets in another encoding, so a kernel sample kept `function_name` but
+  got no label. Samples stored before keep missing them until their report is submitted again.
 
 ## [1.18.0] - 2026-12-16
 
