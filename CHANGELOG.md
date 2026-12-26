@@ -31,6 +31,9 @@ stored differently: no migration, and going back to 1.18.0 is a plain downgrade.
 
 ### Fixed
 
+- **`mcrit client export` no longer overwrites a file with `null` when the export fails (#394).** The
+  server refuses an export over 1 GiB, for one; the command wrote `null`, said "wrote export" and
+  exited 0. A failed export or import now prints the server's reason and exits 1.
 - **Minhashes and pichashes are stale by their own architecture's escaping (#345).** smda declares
   one `ESCAPER_DOWNWARD_COMPATIBILITY` for all escapers, and 5.0.2 raised it from 4.4.5 for an ARM
   change alone, so under smda 5.0.2 or newer every sample an older smda hashed counted as stale:
