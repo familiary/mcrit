@@ -31,6 +31,9 @@ stored differently: no migration, and going back to 1.18.0 is a plain downgrade.
 
 ### Fixed
 
+- **`POST /query/function` answers a 400 for a function it cannot match.** A function too small to
+  get a MinHash, or a report that does not hold exactly one function, ended in a 500. The 400 says
+  which of the two it was.
 - **Minhashes and pichashes are stale by their own architecture's escaping (#345).** smda declares
   one `ESCAPER_DOWNWARD_COMPATIBILITY` for all escapers, and 5.0.2 raised it from 4.4.5 for an ARM
   change alone, so under smda 5.0.2 or newer every sample an older smda hashed counted as stale:
