@@ -633,6 +633,17 @@ class StorageInterface:
         """
         raise NotImplementedError
 
+    def isSampleComplete(self, sample_id: int) -> bool:
+        """Check if a sample is stored and no deletion of it has begun, so that what was read of it before is all of it.
+
+        Args:
+            sample_id: the sample id to check
+
+        Returns:
+            True if the sample_id exists and is not being deleted, False otherwise
+        """
+        return self.isSampleId(sample_id)
+
     def isFunctionId(self, function_id: int) -> bool:
         """Check if a function with function_id exists in storage.
 

@@ -2350,6 +2350,10 @@ class MongoDbStorage(StorageInterface):
             is_sample_id = bool(self._getDb().samples.find_one({"sample_id": sample_id}))
         return is_sample_id
 
+    def isSampleComplete(self, sample_id: int) -> bool:
+        # deleteSample sets the flag before it removes anything a sample is read from, and the sample itself last
+        return self._getDb().samples.find_one({"sample_id": sample_id, "pichash_counts_removed": {"$ne": True}}, {"_id": 1}) is not None
+
     def getPicHashMatchesBySampleId(self, sample_id: int) -> Optional[Dict[int, Set[Tuple[int, int, int]]]]:
         if not self.isSampleId(sample_id):
             return None

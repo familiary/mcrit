@@ -87,6 +87,38 @@ class MemoryImportSampleIdentityTest(unittest.TestCase):
         crafted["function_entries"] = {key: crafted["function_entries"].pop(exported_key)}
         return crafted
 
+    def test_an_export_leaves_out_a_sample_deleted_before_its_turn(self):
+        sample_ids = self.storage.getSampleIds()
+        self.storage.deleteSample(self.victim.sample_id)
+        with patch.object(self.storage, "getSampleIds", return_value=sample_ids):
+            self._assertExportsHoldOnlyTheOtherSample()
+
+    def test_an_export_leaves_out_a_sample_deleted_while_it_is_read(self):
+        """exported without its functions, it would keep the importing instance from ever taking the real sample (#395)"""
+        read = self.storage.getSampleById
+        for exporter in (self.index.getExportData, lambda: json.loads(b"".join(self.index.getExportJson()))):
+            deleted = []
+
+            def read_and_delete(sample_id):
+                entry = read(sample_id)
+                if sample_id == self.victim.sample_id and not deleted:
+                    deleted.append(sample_id)
+                    self.storage.deleteSample(sample_id)
+                return entry
+
+            with patch.object(self.storage, "getSampleById", side_effect=read_and_delete):
+                self._assertHoldsOnlyTheOtherSample(exporter())
+            self.victim = self.storage.addSmdaReport(load_report(EXAMPLE_REPORT))
+
+    def _assertExportsHoldOnlyTheOtherSample(self):
+        self._assertHoldsOnlyTheOtherSample(self.index.getExportData())
+        self._assertHoldsOnlyTheOtherSample(json.loads(b"".join(self.index.getExportJson())))
+
+    def _assertHoldsOnlyTheOtherSample(self, export):
+        self.assertEqual([self.other.sha256], list(export["sample_entries"]))
+        self.assertEqual([self.other.sha256], list(export["function_entries"]))
+        self.assertEqual((1, self.other.statistics["num_functions"]), (export["content"]["num_samples"], export["content"]["num_functions"]))
+
     def test_importSampleEntry_answers_none_for_a_known_sha256(self):
         entry = SampleEntry(load_report(EXAMPLE_REPORT), sample_id=self.other.sample_id, family_id=self.victim.family_id)
         self.assertIsNone(self.storage.importSampleEntry(entry))
@@ -156,6 +188,13 @@ class MongoImportSampleIdentityTest(MemoryImportSampleIdentityTest):
         client = pymongo.MongoClient(server, int(port))
         for name in (cls.mongo_db_name, cls.mongo_db_name + "_target"):
             client.drop_database(name)
+
+    def test_an_export_leaves_out_a_sample_whose_deletion_is_under_way(self):
+        """its functions are gone, the sample itself goes last"""
+        with patch.object(self.storage, "_deleteSmdaExtras", side_effect=RuntimeError), self.assertRaises(RuntimeError):
+            self.storage.deleteSample(self.victim.sample_id)
+        self.assertTrue(self.storage.isSampleId(self.victim.sample_id))
+        self._assertExportsHoldOnlyTheOtherSample()
 
     def test_an_operator_as_sha256_matches_nothing(self):
         before = self._function_counts()
