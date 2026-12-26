@@ -293,7 +293,7 @@ class McritConsole:
         client_query = subparser_client.add_parser("query", help="Query MCRIT with a sample incl. disassembly using SMDA if needed.")
         client_query.add_argument("filepath", type=str, help="Submit the folllowing <filepath>.")
         client_query.add_argument("-a", "--base_addr", type=str, help="Set a base_addr and treat this file as mapped buffer (0x<addr> as hexadecimal int or <addr> as decimal int.")
-        client_query.add_argument("-b", "--bitness", type=str, help="When processing as buffer, use this bitness ([32, 64] - default: 32 bit)")
+        client_query.add_argument("-b", "--bitness", type=str, help="When processing as buffer, use this bitness ([32, 64] - default: smda decides)")
         client_query.add_argument("-o", "--output", type=str, help="Optionally store matching report in folder OUTPUT.")
         client_query.add_argument("-s", "--smda", action="store_true", help="Assume provided input file is a SMDA report.")
         client_query.add_argument("-f", "--force-recalculation", action="store_true", help="Do not rely on cached results, instead always recalculate the matching.")
@@ -428,9 +428,13 @@ class McritConsole:
             smda_report = SmdaReport.fromFile(args.filepath)
             job_id = self.client.requestMatchesForSmdaReport(smda_report, force_recalculation=args.force_recalculation)
         else:
-            if base_addr:
+            if base_addr is not None:
                 job_id = self.client.requestMatchesForMappedBinary(
-                    readFileContent(args.filepath), disassemble_locally=False, base_address=base_addr, force_recalculation=args.force_recalculation
+                    readFileContent(args.filepath),
+                    disassemble_locally=False,
+                    base_address=base_addr,
+                    force_recalculation=args.force_recalculation,
+                    bitness=int(args.bitness) if args.bitness is not None else None,
                 )
             else:
                 job_id = self.client.requestMatchesForUnmappedBinary(readFileContent(args.filepath), disassemble_locally=False, force_recalculation=args.force_recalculation)

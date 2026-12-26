@@ -248,6 +248,16 @@ class JobCacheTest(unittest.TestCase):
                     getattr(self.index, name)(*args, shortlist_size=None, shortlist_unavailable=None)
                     self.assertNotIn("shortlist_size", submitted["kwargs"])
 
+    def test_the_bitness_of_a_dump_is_part_of_the_job_only_when_given(self):
+        """Left out, the job's cache key stays what it was before there was a bitness."""
+        with patch.object(MinHashIndex.__mro__[1], "getMatchesForMappedBinary", create=True) as submit:
+            self.index.getMatchesForMappedBinary(b"MZ", 0x1000)
+            self.index.getMatchesForMappedBinary(b"MZ", 0x1000, bitness=None)
+            self.assertEqual(submit.call_args_list[0], submit.call_args_list[1])
+            self.assertNotIn("bitness", submit.call_args.kwargs)
+            self.index.getMatchesForMappedBinary(b"MZ", 0x1000, bitness=64)
+            self.assertEqual(64, submit.call_args.kwargs["bitness"])
+
     def test_direct_callers_are_keyed_on_the_values_too(self):
         """Resolution happens in MinHashIndex, so a script or library caller gets it as the server does."""
         minhash_config = self.index.config.MINHASH_CONFIG
@@ -514,6 +524,42 @@ class ClientTest(unittest.TestCase):
         falcon.testing.TestClient(app).simulate_get("/matches/sample/7", query_string="band_df_cutoff=50")
         self.assertEqual((100, 50), (index.getMatchesForSample.call_args.kwargs["shortlist_size"], index.getMatchesForSample.call_args.kwargs["band_df_cutoff"]))
 
+    def test_the_client_sends_the_bitness_of_a_dump_only_when_given(self):
+        client = McritClient("http://mcrit.test")
+        with patch("mcrit.client.McritClient.requests.Session.post") as post:
+            post.return_value.status_code = 200
+            post.return_value.json.return_value = {"status": "successful", "data": "0123456789abcdef01234567"}
+            client.requestMatchesForMappedBinary(b"MZ", 0x1000, disassemble_locally=False, bitness=64)
+            self.assertEqual(64, post.call_args.kwargs["params"]["bitness"])
+            client.requestMatchesForMappedBinary(b"MZ", 0x1000, disassemble_locally=False)
+            self.assertNotIn("bitness", post.call_args.kwargs["params"])
+        with patch("mcrit.client.McritClient.Disassembler") as disassembler:
+            disassembler.return_value.disassembleBuffer.return_value.status = "error"
+            client.requestMatchesForMappedBinary(b"MZ", 0x1000, bitness=64)
+            disassembler.return_value.disassembleBuffer.assert_called_once_with(b"MZ", 0x1000, bitness=64)
+
+    def test_the_route_hands_the_bitness_of_a_dump_to_the_job(self):
+        index = MagicMock()
+        index.config = configured()
+        index.getMatchesForMappedBinary.return_value = "0123456789abcdef01234567"
+
+        def status(query_string):
+            # not through the test client, whose WSGI validator rejects the handler's size-less stream.read()
+            request = falcon.testing.create_req(method="POST", path="/query/binary/mapped/0x1000", query_string=query_string, body=b"MZ")
+            response = falcon.Response()
+            QueryResource(index).on_post_query_binary_mapped(request, response, base_address="0x1000")
+            return response.status
+
+        for query_string, bitness in (("bitness=64", 64), ("bitness=32", 32), ("bitness=", None), ("", None)):
+            with self.subTest(query_string):
+                self.assertEqual(falcon.HTTP_200, status(query_string))
+                self.assertEqual(bitness, index.getMatchesForMappedBinary.call_args.kwargs["bitness"])
+        index.getMatchesForMappedBinary.reset_mock()
+        for query_string in ("bitness=16", "bitness=abc", "bitness=32&bitness=64"):
+            with self.subTest(query_string):
+                self.assertEqual(falcon.HTTP_400, status(query_string))
+        index.getMatchesForMappedBinary.assert_not_called()
+
 
 KNOBS: Dict[str, Any] = {"shortlist_size": 3, "band_df_cutoff": 4}
 
@@ -545,6 +591,14 @@ class ForwardingTest(unittest.TestCase):
                     self.assertEqual(knobs, {knob: matcher.call_args.kwargs[knob] for knob in knobs})
                     # a fallback its arguments did not foresee keeps the job from being reused
                     self.assertEqual(fell_back, isinstance(result, UncacheableResult))
+
+    def test_a_dump_is_disassembled_with_the_bitness_asked_for(self):
+        worker = Worker.__new__(Worker)
+        for options, bitness in (({"bitness": 64}, 64), ({}, None)):
+            with self.subTest(options), patch("mcrit.Worker.MatcherQuery") as matcher, patch("mcrit.Worker.Disassembler") as disassembler:
+                matcher.return_value.fellBackUnforeseen.return_value = False
+                worker.getMatchesForMappedBinary(b"MZ", 0x1000, **options)
+                disassembler.return_value.disassembleBuffer.assert_called_once_with(b"MZ", 0x1000, bitness=bitness)
 
     def test_vs_matching_takes_the_cutoff_and_no_shortlist(self):
         worker = Worker.__new__(Worker)

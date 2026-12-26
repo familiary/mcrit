@@ -745,12 +745,13 @@ class Worker(QueueRemoteCallee):
         shortlist_size=None,
         band_df_cutoff=None,
         shortlist_unavailable=None,
+        bitness=None,
         progress_reporter=NoProgressReporter(),
     ):
         config = SmdaConfig()
         SMDA_REPORT = None
         DISASSEMBLER = Disassembler(config)
-        SMDA_REPORT = DISASSEMBLER.disassembleBuffer(binary, base_address)
+        SMDA_REPORT = DISASSEMBLER.disassembleBuffer(binary, base_address, bitness=bitness)
         matcher = MatcherQuery(
             self,
             minhash_threshold=minhash_threshold,

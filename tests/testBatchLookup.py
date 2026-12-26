@@ -292,5 +292,35 @@ class ClientGetFamiliesByIdsTest(unittest.TestCase):
             self.assertEqual({}, default_client.getFamiliesByIds([1]))
 
 
+class ClientFamilyListingTest(unittest.TestCase):
+    def test_families_and_their_samples_are_keyed_by_int(self):
+        """As the batch lookups key them, and not by the text JSON carries an id as."""
+        client = McritClient("http://mcrit.test")
+        families = {"status": "successful", "data": {"1": _family_dict(1, "fam_one"), "2": _family_dict(2, "fam_two")}}
+        with patch("mcrit.client.McritClient.requests.Session.get", return_value=_answer(200, families)):
+            result = client.getFamilies()
+        assert result is not None
+        self.assertEqual({1: "fam_one", 2: "fam_two"}, {k: v.family_name for k, v in result.items()})
+        family = {"status": "successful", "data": {**_family_dict(1, "fam_one"), "samples": {"5": _sample_dict(5)}}}
+        with patch("mcrit.client.McritClient.requests.Session.get", return_value=_answer(200, family)):
+            samples = client.getSamplesByFamilyId(1)
+        assert samples is not None
+        self.assertEqual({5: 5}, {k: v.sample_id for k, v in samples.items()})
+
+
+class ClientExportTest(unittest.TestCase):
+    def test_an_empty_sample_list_answers_without_a_request(self):
+        """GET /export/ with no ids behind it is the export of the whole instance."""
+        for client in (McritClient("http://mcrit.test"), McritClient("http://mcrit.test", raw_responses=True)):
+            with patch("mcrit.client.McritClient.requests.Session.get", return_value=_answer(200, {"status": "successful", "data": {"content": {}}})) as get:
+                self.assertEqual({}, client.getExportData(sample_ids=[]))
+                get.assert_not_called()
+
+    def test_no_sample_list_still_asks_for_everything(self):
+        with patch("mcrit.client.McritClient.requests.Session.get", return_value=_answer(200, {"status": "successful", "data": {"content": {}}})) as get:
+            self.assertEqual({"content": {}}, McritClient("http://mcrit.test").getExportData())
+        self.assertEqual("http://mcrit.test/export?compress=True", get.call_args.args[0])
+
+
 if __name__ == "__main__":
     unittest.main()

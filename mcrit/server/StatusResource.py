@@ -264,7 +264,7 @@ class StatusResource:
 
     @timing
     def on_get_search_families(self, req, resp):
-        """Search families by name. Query parameters: ``query`` (search term, e.g. ``name:?emotet``), ``sort_by``, ``is_ascending`` (default true), ``limit``, ``cursor`` (forward/backward cursor of a previous page). Answers ``search_results`` keyed by id, a ``cursor`` pair and an ``id_match`` when the term is an id. A field/operator combination the backend cannot serve, a value the field cannot hold, an unusable cursor or a query the parser cannot take apart answers 400."""
+        """Search families by name. Query parameters: ``query`` (search term, e.g. ``family_name:?emotet``), ``sort_by``, ``is_ascending`` (default true), ``limit``, ``cursor`` (forward/backward cursor of a previous page). Answers ``search_results`` keyed by id, a ``cursor`` pair and an ``id_match`` when the term is an id. A ``<name>:`` that is no field of the entries is searched as plain text. A field/operator combination the backend cannot serve, a value the field cannot hold, an unusable cursor or a query the parser cannot take apart answers 400."""
         self._respond_search(req, resp, self.index.getFamilySearchResults, "on_get_search_families")
 
     @timing

@@ -228,7 +228,8 @@ class Job:
         if "payload" in self._data and "params" in self._data["payload"] and "method" in self._data["payload"]:
             method_str = self._data["payload"]["method"]
             method_str += "(" + ", ".join([str(v) for v in self.arguments]) + ")"
-            if len(method_str) > 50:
+            # only what the cut makes shorter
+            if len(method_str) > 111:
                 method_str = method_str[:107] + "..." + ")"
         return method_str
 

@@ -17,6 +17,7 @@ from mcrit.config.StorageConfig import StorageConfig
 from mcrit.index.MatchingParameters import applyMatchingPreset, resolveMatchingParams
 from mcrit.index.SearchCursor import FullSearchCursor, MinimalSearchCursor, sortSpec
 from mcrit.index.SearchQueryParser import SearchQueryParser
+from mcrit.index.SearchQueryTree import UnknownFieldResolver
 from mcrit.libs.utility import MAX_DECOMPRESSION_RATIO, MIN_IMPORT_DECOMPRESSED_SIZE, compress_encode, compress_encode_fragments, decompress_decode
 from mcrit.matchers.MatcherQueryFunction import MatcherQueryFunction
 from mcrit.minhash.EscaperFingerprint import FINGERPRINT_UNAVAILABLE, getCompatibilityThresholdsByArchitecture, getEscaperFingerprint, getEscaperFingerprints
@@ -384,7 +385,7 @@ class MinHashIndex(QueueRemoteCaller(Worker)):
             if sample_entry_dict.get("architecture") is not None and not isinstance(sample_entry_dict["architecture"], str):
                 raise ImportRejected(f"sample {sample_sha256} states its architecture as something other than text")
             # skip samples that are present already
-            if sample_sha256 in present_sha256s:
+            if sample_sha256.lower() in present_sha256s:
                 LOGGER.info(f"Sample with SHA256 {sample_sha256} already present in database, skipping...")
                 num_samples_skipped += 1
                 num_functions_skipped += num_functions
@@ -512,7 +513,10 @@ class MinHashIndex(QueueRemoteCaller(Worker)):
             import_size = sum(len(content) for content in export_data["function_entries"].values() if isinstance(content, str))
         inflation_budget = max(MAX_DECOMPRESSION_RATIO * import_size, MIN_IMPORT_DECOMPRESSED_SIZE)
         # looked up apart from reading the export, so that an error of the storage is not taken for one of the export
-        present_sha256s = storage.getPresentSha256s(export_data["sample_entries"])
+        # a hash is the same in either case, and samples stored before addReport lowercased it may be
+        # here in uppercase (#398)
+        exported_sha256s = [sha256 for sha256 in export_data["sample_entries"] if isinstance(sha256, str)]
+        present_sha256s = {sha256.lower() for sha256 in storage.getPresentSha256s([variant for sha256 in exported_sha256s for variant in (sha256.lower(), sha256.upper())])}
         # a first pass reads everything the export holds - inflates and parses each sample's content,
         # builds its sample and function entries - before anything is stored, so that an import that
         # is refused or malformed stores nothing, not the samples before the one that failed. It keeps
@@ -632,7 +636,10 @@ class MinHashIndex(QueueRemoteCaller(Worker)):
                 # here after all - stated apart from its key, or added by another writer since the check
                 # above. Its functions must not follow: they would land on the sample_id the export
                 # carries, and as it is not this import's, it is not removed should the import fail later
-                remapped_sample_entry = storage.importSampleEntry(sample_entry) if sample_entry.sha256 == sample_sha256 else None
+                is_consistent = sample_entry.sha256 == sample_sha256
+                if is_consistent:
+                    sample_entry.sha256 = sample_sha256.lower()
+                remapped_sample_entry = storage.importSampleEntry(sample_entry) if is_consistent else None
                 if remapped_sample_entry is None:
                     LOGGER.warning("Sample with SHA256 %s was not added (entry states SHA256 %r), skipping it and its functions...", sample_sha256, sample_entry.sha256)
                     import_report["num_samples_skipped"] += 1
@@ -730,7 +737,7 @@ class MinHashIndex(QueueRemoteCaller(Worker)):
     def repairMinHashes(self):
     def getMatchesForReport(self, report):
     def getMatchesForSmdaReport(self, report_json, minhash_threshold=None):
-    def getMatchesForMappedBinary(self, binary, base_address, minhash_threshold=None):
+    def getMatchesForMappedBinary(self, binary, base_address, minhash_threshold=None, bitness=None):
     def getMatchesForUnmappedBinary(self, binary, minhash_threshold=None):
     def getMatchesForSample(self, sample_id, minhash_threshold=None):
     def getMatchesForSampleVs(self, sample_id, other_sample_id, minhash_threshold=None):
@@ -750,14 +757,18 @@ class MinHashIndex(QueueRemoteCaller(Worker)):
         # checked before the lookup, where MongoDB would read an object as a query operator
         if not SampleEntry.isValidSha256(smda_report.sha256):
             raise ValueError("the report's sha256 is not 64 hex digits")
+        # either case is accepted, one is stored: storage compares the text
+        smda_report.sha256 = smda_report.sha256.lower()
         for smda_function in smda_report.getFunctions():
             # None is a function without a PicHash (stored as 0); anything else is stored through hex()
             pic_hash = smda_function.pic_hash
             if pic_hash is not None and (not isinstance(pic_hash, int) or isinstance(pic_hash, bool) or not 0 <= pic_hash < 2**64):
                 raise ValueError(f"the pic_hash of function at {smda_function.offset} is not an unsigned 64-bit integer")
         storage = self.getStorage()
-        sample_entry = storage.getSampleBySha256(smda_report.sha256)
+        sample_entry = self.getSampleBySha256(smda_report.sha256)
         if sample_entry:
+            # it may be stored in uppercase, and is looked up again for its labels
+            smda_report.sha256 = sample_entry.sha256
             # the sample may well be someone else's: its labels are held to what a rename could set
             self._storage.updateFunctionLabels(smda_report, username, checked=True)
             return {"existed": True, "sample_info": sample_entry.toDict()}
@@ -859,6 +870,7 @@ class MinHashIndex(QueueRemoteCaller(Worker)):
         shortlist_size=None,
         band_df_cutoff=None,
         shortlist_unavailable=None,
+        bitness=None,
         **job_options,
     ):
         knobs = dict(
@@ -869,6 +881,9 @@ class MinHashIndex(QueueRemoteCaller(Worker)):
             band_df_cutoff=band_df_cutoff,
             shortlist_unavailable=shortlist_unavailable,
         )
+        if bitness is not None:
+            # only when given: a job without one keeps the arguments, and so the cache key, it always had
+            job_options["bitness"] = bitness
         return self._submitMatchingJob("getMatchesForMappedBinary", (binary, base_address), knobs, job_options)
 
     def getMatchesForUnmappedBinary(
@@ -1194,7 +1209,9 @@ class MinHashIndex(QueueRemoteCaller(Worker)):
         return self.getStorage().getMatchesForPicBlockHash(picblockhash)
 
     def getSampleBySha256(self, sample_sha256):
-        return self.getStorage().getSampleBySha256(sample_sha256)
+        storage = self.getStorage()
+        # a sample submitted in uppercase before addReport normalised the hash is stored that way
+        return storage.getSampleBySha256(sample_sha256.lower()) or storage.getSampleBySha256(sample_sha256.upper())
 
     #### SEARCH ####
 
@@ -1219,7 +1236,12 @@ class MinHashIndex(QueueRemoteCaller(Worker)):
     # search_term and sort_by_list that were used when the cursor was returned from mcrit.
     # If those parameters are altered, mcrit's behavior is undefined.
 
-    def _getSearchResultTemplate(self, search_function, search_term, sort_by_list, cursor_str, limit):
+    # what a query can name before a colon, per kind of entry; anything else there is part of a search term
+    FAMILY_SEARCH_FIELDS = frozenset(FamilyEntry.__annotations__) | {"family", "is_library"}
+    SAMPLE_SEARCH_FIELDS = frozenset(SampleEntry.__annotations__)
+    FUNCTION_SEARCH_FIELDS = frozenset(FunctionEntry.__annotations__)
+
+    def _getSearchResultTemplate(self, search_function, search_fields, search_term, sort_by_list, cursor_str, limit):
         assert isinstance(search_term, str)
         # a page at a time: no positive limit, or one beyond the page size, answers a full page
         if not 0 < limit <= self.MAX_SEARCH_RESULTS:
@@ -1233,7 +1255,7 @@ class MinHashIndex(QueueRemoteCaller(Worker)):
         full_cursor = FullSearchCursor(cursor, sort_by_list)
         is_backward_search = not full_cursor.is_forward_search
 
-        parsed_search = self.search_query_parser.parse(search_term)
+        parsed_search = UnknownFieldResolver(search_fields).visit(self.search_query_parser.parse(search_term))
         try:
             search_results_objects = search_function(parsed_search, cursor=full_cursor, max_num_results=limit + 1)
         except TypeError as mismatched_cursor:
@@ -1332,6 +1354,7 @@ class MinHashIndex(QueueRemoteCaller(Worker)):
         sort_data = self._get_sort_data("family_id", sort_by, is_ascending)
         result = self._getSearchResultTemplate(
             storage.findFamilyByString,
+            self.FAMILY_SEARCH_FIELDS,
             search_term,
             sort_data,
             cursor,
@@ -1373,6 +1396,7 @@ class MinHashIndex(QueueRemoteCaller(Worker)):
         sort_data = self._get_sort_data("function_id", sort_by, is_ascending)
         result = self._getSearchResultTemplate(
             storage.findFunctionByString,
+            self.FUNCTION_SEARCH_FIELDS,
             search_term,
             sort_data,
             cursor,
@@ -1401,7 +1425,7 @@ class MinHashIndex(QueueRemoteCaller(Worker)):
         sha_match = None
         if re.match("^[a-fA-F0-9]{64}$", search_term) is not None:
             # both storages answer an unknown hash with None (#158)
-            sample_entry = storage.getSampleBySha256(search_term)
+            sample_entry = self.getSampleBySha256(search_term)
             if sample_entry is not None:
                 sha_match = sample_entry.toDict()
 
@@ -1428,6 +1452,7 @@ class MinHashIndex(QueueRemoteCaller(Worker)):
         sort_data = self._get_sort_data("sample_id", sort_by, is_ascending)
         result = self._getSearchResultTemplate(
             storage.findSampleByString,
+            self.SAMPLE_SEARCH_FIELDS,
             search_term,
             sort_data,
             cursor,

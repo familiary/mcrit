@@ -41,6 +41,21 @@ stored differently: no migration, and going back to 1.18.0 is a plain downgrade.
   `/status` shows as `minhash_compatibility_by_architecture`. A value MCRIT does not know holds
   every architecture to it, as before. A test checks that the running smda still escapes those
   architectures as their 4.4.5 fingerprints say.
+- **`McritClient.getExportData(sample_ids=[])` no longer exports the whole instance (#358).** It
+  answers `{}` without asking the server.
+- **An uppercase sha256 names the same sample as a lowercase one (#359, #398).** Submitting a report
+  or importing an export with a known hash in uppercase no longer stores a second sample, and
+  `GET /samples/sha256/` and the search find the sample either way. New samples are stored under the lowercase hash.
+- **A search term with a colon in it is found (#360).** `CWinApp::Run` was read as a condition on a
+  field `CWinApp` and matched nothing. What stands before the colon is a field only if the searched
+  entries have it, and plain text otherwise.
+- **`mcrit client query --bitness` is used, and `-a 0` counts as an address (#368).** The bitness of a
+  dump was checked and dropped, so smda guessed it. It now reaches the disassembly, also as `bitness`
+  on `/query/binary/mapped/` and in `McritClient`; left out, smda still decides.
+- **`McritClient.getFamilies()` and `getSamplesByFamilyId()` key by number, `Job.short_parameters` is
+  never longer than the original, and the docs say what `start` is (#372).** Code that looked the
+  families up by text, as in `families["1"]`, now needs `families[1]`. `start` on `/samples` and
+  `/families` is a position in the listing, not an id.
 
 ## [1.18.0] - 2026-12-16
 

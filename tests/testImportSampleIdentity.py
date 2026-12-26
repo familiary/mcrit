@@ -133,6 +133,21 @@ class MemoryImportSampleIdentityTest(unittest.TestCase):
         finally:
             target_storage.clearStorage()
 
+    def test_a_hash_in_another_case_is_the_same_sample(self):
+        """#398: submitting takes either case since #359, and so has an import"""
+        for sha256 in (self.other.sha256.upper(), self.other.sha256):
+            with self.subTest(sha256=sha256):
+                report = self.index.addImportData(self._crafted(sha256, ORPHAN_ID, key=sha256))
+                self.assertEqual((0, 1), (report["num_samples_imported"], report["num_samples_skipped"]))
+        # and it is stored in lowercase, whatever the export says
+        self.storage.deleteSample(self.other.sample_id)
+        uppercase = self._crafted(self.other.sha256.upper(), ORPHAN_ID, key=self.other.sha256.upper())
+        self.assertEqual(1, self.index.addImportData(uppercase)["num_samples_imported"])
+        imported = self.storage.getSampleBySha256(self.other.sha256)
+        assert imported is not None
+        self.assertEqual(self.other.statistics["num_functions"], len(self.storage.getFunctionIdsBySampleId(imported.sample_id) or []))
+        self.assertEqual(0, self.index.addImportData(self.export)["num_samples_imported"])
+
     def test_an_honest_import_is_unchanged(self):
         target = MinHashIndex(storage_config(None if self.mongo_db_name is None else self.mongo_db_name + "_target"))
         target.getStorage().clearStorage()
