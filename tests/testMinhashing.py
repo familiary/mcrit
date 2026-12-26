@@ -50,6 +50,21 @@ class MinHashingTestSuite(unittest.TestCase):
         self.assertTrue(set(expected.keys()) <= set(tested))
         self.assertTrue(356 in tested)
 
+    def testEveryStrategyHashesEveryFunction(self):
+        smda_report = SmdaReport.fromFile(os.path.join(os.path.dirname(os.path.abspath(__file__)), "example_report.smda"))
+        assert smda_report is not None
+        for strategy in (MinHasher.MINHASH_STRATEGY_HASH_ALL, MinHasher.MINHASH_STRATEGY_XOR_ALL, MinHasher.MINHASH_STRATEGY_SEGMENTED):
+            with self.subTest(strategy=strategy):
+                minhash_config = MinHashConfig(MINHASH_STRATEGY=strategy)
+                minhasher = MinHasher(minhash_config, ShinglerConfig())
+                functions = [(function.offset, function) for function in smda_report.getFunctions() if minhasher.isMinHashableFunction(function)]
+                minhashes = minhasher.calculateMinHashesFromStorage(functions)
+                self.assertEqual([offset for offset, _ in functions], [minhash.function_id for minhash in minhashes])
+                self.assertEqual({minhash_config.MINHASH_SIGNATURE_LENGTH}, {len(minhash.minhash_int) for minhash in minhashes})
+                # another hasher has to arrive at the same values, or stored minhashes would not match
+                again = MinHasher(minhash_config, ShinglerConfig()).calculateMinHashesFromStorage(functions)
+                self.assertEqual([minhash.minhash for minhash in minhashes], [minhash.minhash for minhash in again])
+
     def testMatching(self):
         minhash_a = MinHash(function_id=1, minhash_signature=[0x30, 0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39])
         minhash_b = MinHash(function_id=2, minhash_signature=[0x30, 0x31, 0x30, 0x33, 0x30, 0x30, 0x30, 0x37, 0x38, 0x39])

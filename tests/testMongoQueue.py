@@ -486,6 +486,16 @@ class MongoQueueTest(TestCase):
         file_id = self.queue._file_to_grid(b"again")
         self.assertEqual(b"again", self.queue._grid_to_file(file_id, results_only=False))
 
+    def test_clear_resets_the_job_statistics(self):
+        self.queue.put({"method": "test_method", "descriptor": "a"})
+        self.queue.put({"method": "test_method", "descriptor": "b"})
+        self.queue.next()
+        self.assertEqual({"queued": 1, "in_progress": 1}, {state: count for state, count in self.queue.getQueueStatistics()["test_method"].items() if count})
+        self.queue.clear()
+        self.assertEqual(0, sum(self.queue.getQueueStatistics()["test_method"].values()))
+        self.queue.put({"method": "test_method", "descriptor": "c"})
+        self.assertEqual({"queued": 1}, {state: count for state, count in self.queue.getQueueStatistics()["test_method"].items() if count})
+
     def test_context_manager_complete(self):
         self.queue.put({"method": "test_method", "context_id": "alpha", "data": [1, 2, 3], "more-data": time.time()})
         job = self.queue.next()

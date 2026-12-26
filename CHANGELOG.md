@@ -41,6 +41,17 @@ stored differently: no migration, and going back to 1.18.0 is a plain downgrade.
   `/status` shows as `minhash_compatibility_by_architecture`. A value MCRIT does not know holds
   every architecture to it, as before. A test checks that the running smda still escapes those
   architectures as their 4.4.5 fingerprints say.
+- **The jobs of a cross compare of selected samples honour `compact=true` and name their sample
+  (#363).** Their compact result no longer carries every function match, and MCRITweb lists such a
+  job on the page of the sample it was run for.
+- **A respawn resets the job statistics (#364).** `/jobs/stats` kept reporting the jobs from before
+  the respawn until it was asked with `with_refresh=true`. The methods stay listed, with counts of 0.
+- **`BAND_MATCHES_REQUIRED` and `STORAGE_MAX_EXPORT_SIZE` survive exporting and loading a config
+  (#369).** A changed value silently went back to the default. A config exported before still loads,
+  with the default for both.
+- **`MINHASH_STRATEGY` 1 produces minhashes (#370).** Every function was skipped with a warning while
+  the job succeeded, so matching ran on pichashes alone. Functions already stored that way are hashed
+  by `GET /complete_minhashes`, as long as their disassembly was kept.
 
 ## [1.18.0] - 2026-12-16
 

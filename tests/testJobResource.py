@@ -70,6 +70,15 @@ class ResultRoutesServeTheStoredBytes(unittest.TestCase):
             else:
                 index.getResultBytes.assert_not_called()
 
+    def test_compact_drops_the_function_matches_of_a_group_job(self):
+        # the per-sample job of a cross compare of selected samples
+        job_data = {"payload": {"method": "getMatchesForSampleVsGroup", "params": '{"0": 7, "1": [8, 9]}'}, "_id": JOB_ID}
+        index, resource = self._resource(job_data=job_data)
+        resp = falcon.Response()
+        resource.on_get_job_result(self._request("compact=true"), resp, JOB_ID)
+        assert resp.data is not None
+        self.assertEqual({"samples": [[4, 5]]}, json.loads(resp.data)["data"]["matches"])
+
     def test_compact_leaves_a_non_matching_job_alone(self):
         index, resource = self._resource(job_data={"payload": {"method": "getUniqueBlocks", "params": "[[1]]"}, "_id": JOB_ID})
         resp = falcon.Response()
