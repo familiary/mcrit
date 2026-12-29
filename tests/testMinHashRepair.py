@@ -8,6 +8,7 @@ import falcon
 import falcon.testing
 import pymongo
 import pytest
+from packaging import version
 from smda.common.SmdaReport import SmdaReport
 from smda.SmdaConfig import SmdaConfig
 
@@ -17,11 +18,12 @@ from mcrit.config.MinHashConfig import MinHashConfig
 from mcrit.config.QueueConfig import QueueConfig
 from mcrit.config.StorageConfig import StorageConfig
 from mcrit.index.MinHashIndex import MinHashIndex
-from mcrit.minhash.EscaperFingerprint import getCompatibilityThresholdsByArchitecture
+from mcrit.minhash.EscaperFingerprint import PROBED_ARCHITECTURES, getCompatibilityThresholdsByArchitecture, getRunningEscaperStamps
 from mcrit.minhash.MinHasher import MINHASH_SHINGLER_REVISION
 from mcrit.queue.QueueFactory import QueueFactory
 from mcrit.server.StatusResource import StatusResource
 from mcrit.storage.StorageFactory import StorageFactory
+from mcrit.storage.StorageInterface import STALE_MINHASH_REASONS, StorageInterface
 from mcrit.Worker import Worker
 
 from .context import config, getTestMongoServerAndPort
@@ -327,7 +329,309 @@ class ArchitectureThresholdsMongo(ArchitectureThresholds):
                 storage._database.samples.update_many({}, {"$set": {"pichash_smda_version": None, "smda_version": "4.11.0"}})
             stale = sorted(document["sample_id"] for document in storage._database.samples.find(storage._stalePicHashQuery("5.0.2")))
             self.assertEqual([sample_ids["arm"]], stale, unstamped)
-            self.assertEqual(2, storage._database.samples.count_documents(storage._stalePicHashQuery("5.0.3")), unstamped)
+            # an Intel sample's PIC hashes are held to smda's PIC hash escape version for Intel (#347)
+            self.assertEqual(1, storage._database.samples.count_documents(storage._stalePicHashQuery("5.0.3")), unstamped)
+
+
+class EscaperStamps(unittest.TestCase):
+    """#347: a sample records the escaper of its architecture with its minhashes, as the fingerprint
+    of its probe and the hash of its code. It is stale when the probe fingerprint differs, and when
+    the threshold calls it stale only if the code hash differs too. Only the smda that hashed a
+    sample stamps it, at once or as storage connects."""
+
+    def _index(self, storage_config=None):
+        index = MinHashIndex(config if storage_config is None else storage_config)
+        storage = index.getStorage()
+        sample_ids = {}
+        for architecture, sha256 in (("intel", "ab" * 32), ("arm", "cd" * 32)):
+            report = SmdaReport.fromFile(EXAMPLE_REPORT)
+            assert report is not None
+            report.sha256 = sha256
+            sample_ids[architecture] = storage.addSmdaReport(report).sample_id
+        # no ARM fixture to store: the Intel report, filed under ARM afterwards
+        self._set_architecture(storage, sample_ids["arm"], "arm")
+        storage.setMinHashVersionForSamples(SmdaConfig().VERSION)
+        return index, storage, sample_ids
+
+    def _set_architecture(self, storage, sample_id, architecture):
+        storage._samples[sample_id].architecture = architecture
+
+    def _remove_architecture(self, storage, sample_id):
+        # what a sample entry without one holds
+        storage._samples[sample_id].architecture = None
+
+    def _stamp(self, storage, sample_id):
+        return storage._minhash_escapers.get(sample_id)
+
+    def _pending_stamp(self, storage, sample_id):
+        return storage._minhash_pending_escapers.get(sample_id)
+
+    def _unstamp(self, storage, sample_id):
+        """The sample as hashed before samples recorded their escaper."""
+        storage._minhash_escapers.pop(sample_id, None)
+        storage._minhash_pending_escapers.pop(sample_id, None)
+
+    def _set_pending(self, storage, sample_id, smda_version):
+        storage._minhash_pending[sample_id] = (smda_version, MINHASH_SHINGLER_REVISION)
+        storage._minhash_pending_escapers.pop(sample_id, None)
+
+    def _changed(self, architecture, **changed):
+        """The running escaper, as an smda whose stamp of architecture differs in changed would have it."""
+        running = getRunningEscaperStamps()
+        running[architecture] = {**running[architecture], **{key: "0" * 16 for key in changed}}
+        return patch.object(StorageInterface, "_runningEscaperStamps", return_value=running)
+
+    def test_a_stamped_sample_with_the_running_code_stays_current_when_the_threshold_is_raised(self):
+        storage, sample_ids = self._index()[1:]
+        self.assertEqual(getRunningEscaperStamps()["intel"], self._stamp(storage, sample_ids["intel"]))
+        self.assertEqual(getRunningEscaperStamps()["arm"], self._stamp(storage, sample_ids["arm"]))
+        self.assertEqual([], storage.getSamplesWithStaleMinHashes("9.9.9"))
+        self.assertEqual(0, storage.countSamplesWithStaleMinHashes("9.9.9"))
+
+    def test_a_stamped_sample_with_other_code_is_stale_only_when_the_threshold_says_so(self):
+        storage, sample_ids = self._index()[1:]
+        with self._changed("intel", code=True):
+            self.assertEqual([sample_ids["intel"]], storage.getSamplesWithStaleMinHashes("9.9.9"))
+            self.assertEqual(1, storage.countSamplesWithStaleMinHashes("9.9.9"))
+            self.assertEqual([], storage.getSamplesWithStaleMinHashes(Worker.getMinHashCompatibilityThreshold()))
+
+    def test_a_stamped_sample_with_another_probe_fingerprint_is_stale_whatever_the_threshold(self):
+        storage, sample_ids = self._index()[1:]
+        with self._changed("intel", probe=True):
+            self.assertEqual([sample_ids["intel"]], storage.getSamplesWithStaleMinHashes("1.0.0"))
+            self.assertEqual(1, storage.countSamplesWithStaleMinHashes("1.0.0"))
+
+    def test_without_a_running_stamp_a_sample_is_held_to_the_threshold(self):
+        storage, sample_ids = self._index()[1:]
+        without_arm = {architecture: stamp for architecture, stamp in getRunningEscaperStamps().items() if architecture != "arm"}
+        with patch.object(StorageInterface, "_runningEscaperStamps", return_value=without_arm):
+            self.assertEqual([sample_ids["arm"]], storage.getSamplesWithStaleMinHashes("9.9.9"))
+            self.assertEqual([], storage.getSamplesWithStaleMinHashes(Worker.getMinHashCompatibilityThreshold()))
+
+    def test_a_sample_recorded_as_hashed_by_another_smda_is_not_stamped(self):
+        storage, sample_ids = self._index()[1:]
+        storage.setMinHashVersionForSamples("4.11.0", [sample_ids["intel"]])
+        self.assertIsNone(self._stamp(storage, sample_ids["intel"]))
+        self.assertEqual([sample_ids["intel"]], storage.getSamplesWithStaleMinHashes("9.9.9"))
+        storage.deleteMinHashesForSample(sample_ids["arm"])
+        self.assertIsNone(self._stamp(storage, sample_ids["arm"]))
+
+    def test_only_samples_the_running_smda_hashed_are_stamped_later(self):
+        storage, sample_ids = self._index()[1:]
+        storage.setMinHashVersionForSamples("4.11.0", [sample_ids["intel"]], finish_pending=True)
+        storage.setMinHashVersionForSamples(SmdaConfig().VERSION, [sample_ids["arm"]], finish_pending=True)
+        self._unstamp(storage, sample_ids["arm"])
+        # an Intel sample 4.11.0 hashed is current under the 5.0.2 threshold (#345), but 4.4.5 to
+        # 4.4.7 changed escaping under one threshold too, so nothing tells its escaper
+        self.assertEqual(1, storage.stampMinHashEscapers())
+        self.assertIsNone(self._stamp(storage, sample_ids["intel"]))
+        self.assertEqual(getRunningEscaperStamps()["arm"], self._stamp(storage, sample_ids["arm"]))
+        self.assertEqual(0, storage.stampMinHashEscapers())
+        self.assertEqual([sample_ids["intel"]], storage.getSamplesWithStaleMinHashes("9.9.9"))
+
+    def test_a_pending_sample_is_compatible_by_its_stamp(self):
+        storage, sample_ids = self._index()[1:]
+        self.assertEqual(getRunningEscaperStamps()["arm"], self._pending_stamp(storage, sample_ids["arm"]))
+        self.assertEqual(sorted(sample_ids.values()), storage.getSamplesWithPendingMinHashes("9.9.9"))
+        with self._changed("intel", probe=True):
+            self.assertEqual([sample_ids["arm"]], storage.getSamplesWithPendingMinHashes(Worker.getMinHashCompatibilityThreshold()))
+        with self._changed("intel", code=True):
+            self.assertEqual([sample_ids["arm"]], storage.getSamplesWithPendingMinHashes("9.9.9"))
+            self.assertEqual(sorted(sample_ids.values()), storage.getSamplesWithPendingMinHashes(Worker.getMinHashCompatibilityThreshold()))
+        storage.setMinHashVersionForSamples(SmdaConfig().VERSION, [sample_ids["intel"]], finish_pending=True)
+        self.assertIsNone(self._pending_stamp(storage, sample_ids["intel"]))
+        self.assertEqual([sample_ids["arm"]], storage.getSamplesWithPendingMinHashes("9.9.9"))
+
+    def test_only_pending_markers_the_running_smda_left_are_stamped_later(self):
+        storage, sample_ids = self._index()[1:]
+        self._set_pending(storage, sample_ids["intel"], "4.11.0")
+        self._set_pending(storage, sample_ids["arm"], SmdaConfig().VERSION)
+        self.assertEqual(1, storage.stampMinHashEscapers())
+        self.assertIsNone(self._pending_stamp(storage, sample_ids["intel"]))
+        self.assertEqual(getRunningEscaperStamps()["arm"], self._pending_stamp(storage, sample_ids["arm"]))
+        self.assertEqual([sample_ids["arm"]], storage.getSamplesWithPendingMinHashes("9.9.9"))
+        self.assertEqual(0, storage.stampMinHashEscapers())
+
+    def test_the_reasons_add_up_to_the_stale_samples(self):
+        storage, sample_ids = self._index()[1:]
+        storage.setMinHashVersionForSamples("4.11.0", [sample_ids["arm"]])
+        for changed in ({}, {"code": True}, {"probe": True}, {"probe": True, "code": True}):
+            for threshold in ("1.0.0", Worker.getMinHashCompatibilityThreshold(), "9.9.9"):
+                with self._changed("intel", **changed):
+                    reasons = storage.getStaleMinHashReasonsByArchitecture(threshold)
+                    stale = storage.getSamplesWithStaleMinHashes(threshold)
+                    self.assertEqual(storage.countSamplesWithStaleMinHashes(threshold), sum(sum(counts.values()) for counts in reasons.values()), (changed, threshold))
+                    self.assertEqual(len(stale), storage.countSamplesWithStaleMinHashes(threshold), (changed, threshold))
+                    intel = reasons.get("intel", {})
+                    if changed.get("probe"):
+                        self.assertEqual({"escaper_changed": 1}, intel, threshold)
+                    elif changed.get("code") and threshold == "9.9.9":
+                        self.assertEqual({"older_smda": 1}, intel, threshold)
+                    else:
+                        self.assertEqual({}, intel, (changed, threshold))
+
+    def test_samples_of_a_missing_and_of_a_null_architecture_count_alike(self):
+        storage, sample_ids = self._index()[1:]
+        storage.setMinHashVersionForSamples("4.11.0")
+        self._set_architecture(storage, sample_ids["intel"], None)
+        self._remove_architecture(storage, sample_ids["arm"])
+        reasons = storage.getStaleMinHashReasonsByArchitecture("9.9.9")
+        self.assertEqual(2, storage.countSamplesWithStaleMinHashes("9.9.9"))
+        self.assertEqual({None: {"older_smda": 2}}, reasons)
+
+    def test_status_says_per_architecture_why_samples_are_stale(self):
+        index, storage, sample_ids = self._index()
+        storage.setMinHashVersionForSamples("4.11.0", [sample_ids["arm"]])
+        with self._changed("intel", probe=True):
+            status = index.getStatus(with_pichash=False)["status"]
+            self.assertEqual(storage.countSamplesWithStaleMinHashes(status["minhash_compatibility_threshold"]), status["num_samples_with_stale_minhashes"])
+        staleness = status["staleness_by_architecture"]
+        self.assertEqual({*PROBED_ARCHITECTURES, "other"}, set(staleness))
+        threshold = status["minhash_compatibility_threshold"]
+        for architecture in PROBED_ARCHITECTURES:
+            entry = staleness[architecture]
+            self.assertEqual(
+                {"escaper_fingerprint", "escaper_code_hash", "minhash_threshold", "pichash_threshold", "pichash_threshold_source", "num_samples_with_stale_minhashes"},
+                set(entry),
+            )
+            self.assertEqual(set(STALE_MINHASH_REASONS), set(entry["num_samples_with_stale_minhashes"]))
+            self.assertEqual(status["minhash_compatibility_by_architecture"].get(architecture, threshold), entry["minhash_threshold"])
+        self.assertEqual("smda PIC hash escape version", staleness["intel"]["pichash_threshold_source"])
+        self.assertEqual("escaper compatibility", staleness["arm"]["pichash_threshold_source"])
+        self.assertEqual(threshold, staleness["arm"]["pichash_threshold"])
+        self.assertEqual(getRunningEscaperStamps()["arm"], {"probe": staleness["arm"]["escaper_fingerprint"], "code": staleness["arm"]["escaper_code_hash"]})
+        self.assertEqual(1, staleness["intel"]["num_samples_with_stale_minhashes"]["escaper_changed"])
+        arm_is_older = version.parse("4.11.0") < version.parse(staleness["arm"]["minhash_threshold"])
+        self.assertEqual(int(arm_is_older), staleness["arm"]["num_samples_with_stale_minhashes"]["older_smda"])
+        self.assertEqual(status["num_samples_with_stale_minhashes"], sum(sum(entry["num_samples_with_stale_minhashes"].values()) for entry in staleness.values()))
+        # samples of an architecture without a probe count under other
+        self._set_architecture(storage, sample_ids["arm"], "mips")
+        storage.deleteMinHashesForSample(sample_ids["intel"])
+        staleness = index.getStatus(with_pichash=False)["status"]["staleness_by_architecture"]
+        self.assertEqual({"num_samples_with_stale_minhashes"}, set(staleness["other"]))
+        self.assertEqual(int(arm_is_older), staleness["other"]["num_samples_with_stale_minhashes"]["older_smda"])
+        self.assertEqual({**dict.fromkeys(STALE_MINHASH_REASONS, 0), "not_hashed": 1}, staleness["intel"]["num_samples_with_stale_minhashes"])
+
+
+@pytest.mark.mongo
+class EscaperStampsMongo(EscaperStamps):
+    DB_NAME = "test_escaper_stamps"
+
+    def _mongo_config(self):
+        server, port = getTestMongoServerAndPort()
+        mongo_config = McritConfig()
+        mongo_config.STORAGE_CONFIG = StorageConfig(
+            STORAGE_METHOD=StorageFactory.STORAGE_METHOD_MONGODB, STORAGE_SERVER=server, STORAGE_PORT=port, STORAGE_MONGODB_DBNAME=self.DB_NAME
+        )
+        mongo_config.QUEUE_CONFIG = QueueConfig(QUEUE_METHOD=QueueFactory.QUEUE_METHOD_FAKE)
+        return mongo_config
+
+    def _index(self, storage_config=None):
+        server, port = getTestMongoServerAndPort()
+        self.addCleanup(lambda: pymongo.MongoClient(server, int(port)).drop_database(self.DB_NAME))
+        pymongo.MongoClient(server, int(port)).drop_database(self.DB_NAME)
+        return super()._index(self._mongo_config())
+
+    def _set_architecture(self, storage, sample_id, architecture):
+        storage._database.samples.update_one({"sample_id": sample_id}, {"$set": {"architecture": architecture}})
+
+    def _remove_architecture(self, storage, sample_id):
+        storage._database.samples.update_one({"sample_id": sample_id}, {"$unset": {"architecture": ""}})
+
+    def _sample(self, storage, sample_id):
+        return storage._database.samples.find_one({"sample_id": sample_id})
+
+    def _stamp(self, storage, sample_id):
+        return self._sample(storage, sample_id).get("minhash_escaper")
+
+    def _pending_stamp(self, storage, sample_id):
+        return self._sample(storage, sample_id).get("minhash_pending", {}).get("escaper")
+
+    def _unstamp(self, storage, sample_id):
+        storage._database.samples.update_one({"sample_id": sample_id}, {"$unset": {"minhash_escaper": "", "minhash_pending.escaper": ""}})
+
+    def _set_pending(self, storage, sample_id, smda_version):
+        pending = {"smda_version": smda_version, "shingler_revision": MINHASH_SHINGLER_REVISION}
+        storage._database.samples.update_one({"sample_id": sample_id}, {"$set": {"minhash_pending": pending}})
+
+    def test_storage_stamps_as_it_starts(self):
+        storage, sample_ids = self._index()[1:]
+        storage._database.samples.update_one({"sample_id": sample_ids["intel"]}, {"$set": {"minhash_smda_version": "4.11.0"}})
+        storage._database.samples.update_many({}, {"$unset": {"minhash_escaper": ""}})
+        # the next process to connect stamps the samples its own smda hashed, and only those
+        MinHashIndex(self._mongo_config()).getStorage()._getDb()
+        self.assertIsNone(self._stamp(storage, sample_ids["intel"]))
+        self.assertEqual(getRunningEscaperStamps()["arm"], self._stamp(storage, sample_ids["arm"]))
+
+
+@pytest.mark.mongo
+class PicHashEscapeVersions(unittest.TestCase):
+    """#347: a sample's PIC hashes are stale by smda's own PIC hash escape version for its architecture,
+    where smda declares one, and by the escaper threshold where it does not"""
+
+    DB_NAME = "test_pichash_escape_versions"
+
+    def _storage(self):
+        server, port = getTestMongoServerAndPort()
+        self.addCleanup(lambda: pymongo.MongoClient(server, int(port)).drop_database(self.DB_NAME))
+        mongo_config = McritConfig()
+        mongo_config.STORAGE_CONFIG = StorageConfig(
+            STORAGE_METHOD=StorageFactory.STORAGE_METHOD_MONGODB, STORAGE_SERVER=server, STORAGE_PORT=port, STORAGE_MONGODB_DBNAME=self.DB_NAME
+        )
+        mongo_config.QUEUE_CONFIG = QueueConfig(QUEUE_METHOD=QueueFactory.QUEUE_METHOD_FAKE)
+        pymongo.MongoClient(server, int(port)).drop_database(self.DB_NAME)
+        storage = MinHashIndex(mongo_config).getStorage()
+        report = SmdaReport.fromFile(EXAMPLE_REPORT)
+        assert report is not None
+        sample_id = storage.addSmdaReport(report).sample_id
+        return storage, sample_id
+
+    def _is_stale(self, storage, sample_id, architecture, smda_version, stamped=False):
+        fields = {"architecture": architecture, "pichash_smda_version": smda_version if stamped else None, "smda_version": smda_version}
+        storage._database.samples.update_one({"sample_id": sample_id}, {"$set": fields})
+        return storage._database.samples.count_documents({"sample_id": sample_id, **storage._stalePicHashQuery("5.0.2")}) == 1
+
+    def test_intel_is_held_to_its_pic_hash_escape_version(self):
+        storage, sample_id = self._storage()
+        for stamped in (False, True):
+            # smda declares 4.3.5, but 4.4.2 began to strip the lock prefix
+            self.assertFalse(self._is_stale(storage, sample_id, "intel", "4.4.2", stamped), stamped)
+            self.assertFalse(self._is_stale(storage, sample_id, "intel", "4.4.4", stamped), stamped)
+            self.assertTrue(self._is_stale(storage, sample_id, "intel", "4.4.1", stamped), stamped)
+
+    def _store(self, storage, smda_version):
+        """A report smda_version states, whose first function states a made-up PIC hash."""
+        with open(EXAMPLE_REPORT) as report_file:
+            report_dict = json.load(report_file)
+        report_dict["smda_version"] = smda_version
+        report_dict["sha256"] = "%064x" % abs(hash(smda_version))
+        next(iter(report_dict["xcfg"].values()))["metadata"]["pic_hash"] = 1234567
+        report = SmdaReport.fromDict(report_dict)
+        assert report is not None
+        kept = next(iter(report.getFunctions())).pic_hash == 1234567
+        sample_id = storage.addSmdaReport(report).sample_id
+        stale = storage._database.samples.count_documents({"sample_id": sample_id, **storage._stalePicHashQuery(storage._getPicHashCompatibilityThreshold())}) == 1
+        return kept, storage._database.samples.find_one({"sample_id": sample_id})["pichash_smda_version"], stale
+
+    def test_pic_hashes_smda_keeps_from_a_report_are_stamped_with_its_version(self):
+        storage = self._storage()[0]
+        # smda keeps an Intel report's PIC hashes from 4.3.5 on, MCRIT counts them current from 4.4.2
+        self.assertEqual((True, "4.4.0", True), self._store(storage, "4.4.0"))
+        self.assertEqual((True, "4.4.0", True), self._store(storage, "MCRIT4IDA v1.1.0 viaSMDA 4.4.0"))
+        self.assertEqual((True, SmdaConfig().VERSION, False), self._store(storage, "4.4.2"))
+        # and recomputes them before 4.3.5
+        self.assertEqual((False, SmdaConfig().VERSION, False), self._store(storage, "4.3.0"))
+
+    def test_arm_keeps_the_escaper_threshold(self):
+        storage, sample_id = self._storage()
+        self.assertTrue(self._is_stale(storage, sample_id, "arm", "4.11.0"))
+        self.assertFalse(self._is_stale(storage, sample_id, "arm", "5.0.2"))
+
+    def test_the_ida_plugin_names_the_smda_it_reports_by(self):
+        storage, sample_id = self._storage()
+        self.assertTrue(self._is_stale(storage, sample_id, "intel", "MCRIT4IDA v1.1.0 viaSMDA 4.4.1"))
+        self.assertFalse(self._is_stale(storage, sample_id, "intel", "MCRIT4IDA v1.1.0 viaSMDA 4.4.2"))
+        self.assertTrue(self._is_stale(storage, sample_id, "arm", "MCRIT4IDA v1.1.0 viaSMDA 4.4.0"))
 
 
 class RepairRouteAndClient(unittest.TestCase):

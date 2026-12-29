@@ -1,5 +1,6 @@
 #!/usr/bin/python
 
+import importlib
 import logging
 import unittest
 from unittest.mock import patch
@@ -9,14 +10,21 @@ from smda.common.SmdaFunction import SmdaFunction
 from smda.common.SmdaInstruction import SmdaInstruction
 from smda.SmdaConfig import SmdaConfig
 
+from mcrit.minhash import EscaperFingerprint
 from mcrit.minhash.EscaperFingerprint import (
     ESCAPER_COMPATIBILITY_BY_ARCHITECTURE,
     ESCAPER_PROBE_INSTRUCTIONS,
     FINGERPRINT_UNAVAILABLE,
+    PROBED_ARCHITECTURES,
     getCompatibilityThresholdsByArchitecture,
     getEscapedProbe,
+    getEscaperCodeHashes,
+    getEscaperCodeModules,
     getEscaperFingerprint,
     getEscaperFingerprints,
+    getPicHashEscapeVersions,
+    getPicHashThresholdsByArchitecture,
+    getRunningEscaperStamps,
 )
 
 LOG = logging.getLogger(__name__)
@@ -169,6 +177,128 @@ class CompatibilityThresholdsByArchitectureTestSuite(unittest.TestCase):
         self.assertEqual({}, getCompatibilityThresholdsByArchitecture("4.4.5"))
         self.assertEqual({}, getCompatibilityThresholdsByArchitecture("9.9.9"))
         self.assertNotIn("arm", getCompatibilityThresholdsByArchitecture("5.0.2"))
+
+
+class PicHashEscapeVersionsTestSuite(unittest.TestCase):
+    """#347: PIC hashes are stale by smda's own PIC hash escape version of their architecture"""
+
+    def _smdaFunctionModule(self):
+        return importlib.import_module(SmdaFunction.__module__)
+
+    def testTheDeclaredVersionsAreRead(self):
+        module = self._smdaFunctionModule()
+        if not hasattr(module, "INTEL_PIC_HASH_ESCAPE_VERSION"):
+            self.skipTest("the running smda declares no PIC hash escape versions")
+        escape_versions = getPicHashEscapeVersions()
+        self.assertEqual(".".join(str(part) for part in module.CIL_PIC_HASH_ESCAPE_VERSION), escape_versions["cil"])
+        self.assertEqual({"intel", "aarch64", "cil", "dalvik"}, set(escape_versions))
+
+    def testMcritHoldsTheArchitecturesSmdaChangedLaterToThat(self):
+        # smda declares AArch64 4.2.0 and Intel 4.3.5, though 4.2.9 and 4.4.2 changed escapeBinary
+        module = self._smdaFunctionModule()
+        with patch.object(module, "AARCH64_PIC_HASH_ESCAPE_VERSION", [4, 2, 0], create=True), patch.object(module, "INTEL_PIC_HASH_ESCAPE_VERSION", [4, 3, 5], create=True):
+            self.assertEqual("4.2.9", getPicHashEscapeVersions()["aarch64"])
+            self.assertEqual("4.4.2", getPicHashEscapeVersions()["intel"])
+        with patch.object(module, "INTEL_PIC_HASH_ESCAPE_VERSION", [4, 5, 0], create=True):
+            self.assertEqual("4.5.0", getPicHashEscapeVersions()["intel"])
+
+    def testAMissingVersionLeavesItsArchitectureToTheEscaperThreshold(self):
+        with patch.object(self._smdaFunctionModule(), "DALVIK_PIC_HASH_ESCAPE_VERSION", None, create=True):
+            self.assertNotIn("dalvik", getPicHashEscapeVersions())
+            self.assertNotIn("dalvik", getPicHashThresholdsByArchitecture("9.9.9"))
+            self.assertEqual("4.4.5", getPicHashThresholdsByArchitecture("5.0.2")["dalvik"])
+
+    def testSmdaRecomputesEveryPicHashBefore130(self):
+        with patch.object(self._smdaFunctionModule(), "CIL_PIC_HASH_ESCAPE_VERSION", [1, 2, 0], create=True):
+            self.assertEqual("1.3.0", getPicHashEscapeVersions()["cil"])
+
+    def testArmHasNoneAndKeepsTheEscaperThreshold(self):
+        self.assertNotIn("arm", getPicHashEscapeVersions())
+        self.assertNotIn("arm", getPicHashThresholdsByArchitecture("5.0.2"))
+
+
+# the modules whose code the escapers of the installed smda run, by its version
+KNOWN_CODE_MODULES = {
+    "5.2.0": {
+        "intel": ["smda.intel.IntelInstructionEscaper"],
+        "aarch64": ["smda.aarch64.AArch64CapstoneVerification", "smda.aarch64.AArch64InstructionEscaper", "smda.aarch64.definitions", "smda.common.instruction_set_probe"],
+        "arm": ["smda.arm.ArmInstructionEscaper", "smda.arm.definitions", "smda.common.instruction_set_probe", "smda.common.noreturn"],
+        "cil": ["smda.cil.CilInstructionEscaper"],
+        "dalvik": ["smda.dalvik.DalvikInstructionEscaper", "smda.dalvik.DalvikOpcodeDecoder"],
+    },
+}
+
+
+class EscaperCodeHashTestSuite(unittest.TestCase):
+    """#347: the probes missed changes smda made to escaping, so samples record a hash of the code
+    that escapes them too"""
+
+    def _changed(self, module_name, change):
+        """The code hashes, with change appended to the source of module_name."""
+        module_source = EscaperFingerprint._moduleSource
+
+        def source(name):
+            return module_source(name) + (change if name == module_name else "")
+
+        with patch.object(EscaperFingerprint, "_moduleSource", source):
+            return getEscaperCodeHashes()
+
+    def testItIsStable(self):
+        code_hashes = getEscaperCodeHashes()
+        self.assertEqual(code_hashes, getEscaperCodeHashes())
+        self.assertEqual(set(PROBED_ARCHITECTURES), set(code_hashes))
+        for architecture, code_hash in code_hashes.items():
+            if architecture == "arm" and not SMDA_ESCAPES_ARM:
+                self.assertEqual(FINGERPRINT_UNAVAILABLE, code_hash)
+            else:
+                self.assertRegex(code_hash, "^[0-9a-f]{16}$")
+
+    def testItCoversTheModulesTheEscapersImportTransitively(self):
+        known = KNOWN_CODE_MODULES.get(SmdaConfig().VERSION)
+        if known is None:
+            self.skipTest("no known escaper modules for this smda")
+        self.assertEqual(known, {architecture: getEscaperCodeModules(architecture) for architecture in known})
+
+    def testItMovesWithATokenOfAModuleTheEscaperImportsTransitively(self):
+        # AArch64InstructionEscaper imports AArch64CapstoneVerification, which imports definitions
+        baseline = getEscaperCodeHashes()
+        code_hashes = self._changed("smda.aarch64.definitions", "\nCALL_INS = set()\n")
+        self.assertNotEqual(baseline["aarch64"], code_hashes["aarch64"])
+        self.assertEqual({**baseline, "aarch64": code_hashes["aarch64"]}, code_hashes)
+
+    def testCommentsAndBlankLinesDoNotMoveIt(self):
+        baseline = getEscaperCodeHashes()
+        self.assertEqual(baseline, self._changed("smda.intel.IntelInstructionEscaper", "\n\n# a comment\n\n"))
+        self.assertEqual(EscaperFingerprint._sourceTokens("x = 1\n\n\ny = [1,\n     2]\n"), EscaperFingerprint._sourceTokens("x = 1  # one\n# two\ny = [1,\n  2]\n"))
+        self.assertNotEqual(EscaperFingerprint._sourceTokens("x = 1\n"), EscaperFingerprint._sourceTokens("x = 2\n"))
+        self.assertNotEqual(EscaperFingerprint._sourceTokens("x = 'ab'\n"), EscaperFingerprint._sourceTokens("x = 'a' 'b'\n"))
+
+    def testImportsCountWhereverTheyAreAndWhateverTheyImport(self):
+        source = "\n".join(
+            [
+                "import os",
+                "import smda.intel.definitions",
+                "from smda.dalvik.DalvikOpcodeDecoder import OPCODES",
+                "from smda.aarch64 import definitions",
+                "def escape():",
+                "    from smda.common.SmdaInstruction import SmdaInstruction",
+                "",
+            ]
+        )
+        with patch.object(EscaperFingerprint, "_moduleSource", return_value=source):
+            imported = EscaperFingerprint._importedSmdaModules("smda.intel.IntelInstructionEscaper")
+        self.assertEqual(["smda.aarch64.definitions", "smda.common.SmdaInstruction", "smda.dalvik.DalvikOpcodeDecoder", "smda.intel.definitions"], imported)
+
+    def testAnArchitectureWithoutCodeToHashIsNotStamped(self):
+        with patch("mcrit.minhash.EscaperFingerprint._escaperCodeHash", side_effect=ValueError("no source")):
+            self.assertEqual(dict.fromkeys(PROBED_ARCHITECTURES, FINGERPRINT_UNAVAILABLE), getEscaperCodeHashes())
+        stamps = getRunningEscaperStamps()
+        fingerprints = getEscaperFingerprints()
+        code_hashes = getEscaperCodeHashes()
+        self.assertEqual({architecture: {"probe": fingerprints[architecture], "code": code_hashes[architecture]} for architecture in stamps}, stamps)
+        self.assertEqual(
+            {architecture for architecture in PROBED_ARCHITECTURES if FINGERPRINT_UNAVAILABLE not in (fingerprints[architecture], code_hashes[architecture])}, set(stamps)
+        )
 
 
 if __name__ == "__main__":

@@ -42,6 +42,12 @@ class CompleteMinHashes(unittest.TestCase):
         storage = index.getStorage()
         stored_version, stored_revision = storage._minhash_pending[sample_id]
         storage._minhash_pending[sample_id] = (smda_version or stored_version, stored_revision if shingler_revision is None else shingler_revision)
+        if smda_version:
+            # one that did not record its escaper yet (#347)
+            storage._minhash_pending_escapers.pop(sample_id, None)
+
+    def _set_pending_escaper(self, index, sample_id, stamp):
+        index.getStorage()._minhash_pending_escapers[sample_id] = stamp
 
     def _break_xcfg(self, index, function_id):
         """A disassembly smda cannot rebuild a function from."""
@@ -240,6 +246,15 @@ class CompleteMinHashes(unittest.TestCase):
         self.assertEqual([sample_id], self._stale(index))
         self.assertTrue(all(f.xcfg for f in self._functions(index, sample_id)))
 
+    def test_a_sample_stored_under_another_escaper_probe_fingerprint_is_left_to_repair(self):
+        """#347: the running smda names it, but its marker records another escaper"""
+        index = self._index()
+        sample_id = self._deferred(index)
+        self._set_pending_escaper(index, sample_id, {"probe": "0" * 16, "code": "0" * 16})
+        self.assertEqual([], self._pending(index))
+        self._complete(index)
+        self.assertTrue(all(f.xcfg for f in self._functions(index, sample_id)))
+
     def test_a_sample_stored_by_a_compatible_older_smda_is_finished(self):
         index = self._index()
         sample_id = self._deferred(index)
@@ -368,7 +383,13 @@ class CompleteMinHashesMongo(CompleteMinHashes):
 
     def _set_pending(self, index, sample_id, smda_version=None, shingler_revision=None):
         stored = {"minhash_pending.smda_version": smda_version, "minhash_pending.shingler_revision": shingler_revision}
-        index.getStorage()._getDb().samples.update_one({"sample_id": sample_id}, {"$set": {key: value for key, value in stored.items() if value is not None}})
+        update = {"$set": {key: value for key, value in stored.items() if value is not None}}
+        if smda_version:
+            update["$unset"] = {"minhash_pending.escaper": ""}
+        index.getStorage()._getDb().samples.update_one({"sample_id": sample_id}, update)
+
+    def _set_pending_escaper(self, index, sample_id, stamp):
+        index.getStorage()._getDb().samples.update_one({"sample_id": sample_id}, {"$set": {"minhash_pending.escaper": stamp}})
 
     def _break_xcfg(self, index, function_id):
         db = index.getStorage()._getDb()

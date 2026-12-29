@@ -179,6 +179,10 @@ class MemoryStorage(StorageInterface):
         self._minhash_shingler_revisions: Dict[int, int] = {}
         # sample_id -> (smda version, shingler revision) it was stored by, until its minhashes are recorded
         self._minhash_pending: Dict[int, Tuple[str, int]] = {}
+        # sample_id -> the escaper stamp of its architecture its minhashes, or its pending marker,
+        # were recorded with (#347)
+        self._minhash_escapers: Dict[int, Dict[str, str]] = {}
+        self._minhash_pending_escapers: Dict[int, Dict[str, str]] = {}
         self._counters = defaultdict(lambda: 0)
         # initialize query sample/function ids
         if self._counters["query_samples"] == 0:
@@ -502,6 +506,7 @@ class MemoryStorage(StorageInterface):
             function_entry.minhash_shingle_composition = {}
         self._minhash_versions.pop(sample_id, None)
         self._minhash_shingler_revisions.pop(sample_id, None)
+        self._minhash_escapers.pop(sample_id, None)
         return num_hashed
 
     def deleteRehashableMinHashes(self, progress_reporter=None) -> Set[int]:
@@ -535,22 +540,49 @@ class MemoryStorage(StorageInterface):
         self, smda_version: str, sample_ids: Optional[List[int]] = None, except_sample_ids: Optional[Iterable[int]] = None, finish_pending: bool = False
     ) -> None:
         excepted = set(except_sample_ids or [])
+        stamps = self._escaperStamps(smda_version)
         for sample_id in list(self._samples) if sample_ids is None else sample_ids:
             if sample_id in self._samples and sample_id not in excepted:
+                stamp = stamps.get(self._samples[sample_id].architecture)
                 self._minhash_versions[sample_id] = smda_version
                 self._minhash_shingler_revisions[sample_id] = MINHASH_SHINGLER_REVISION
+                self._setEscaperStamp(self._minhash_escapers, sample_id, stamp)
                 if finish_pending:
                     self._minhash_pending.pop(sample_id, None)
+                    self._minhash_pending_escapers.pop(sample_id, None)
                 elif sample_id in self._minhash_pending:
                     self._minhash_pending[sample_id] = (smda_version, MINHASH_SHINGLER_REVISION)
+                    self._setEscaperStamp(self._minhash_pending_escapers, sample_id, stamp)
+
+    @staticmethod
+    def _setEscaperStamp(stamps: Dict[int, Dict[str, str]], sample_id: int, stamp: Optional[Dict[str, str]]) -> None:
+        if stamp:
+            stamps[sample_id] = stamp
+        else:
+            stamps.pop(sample_id, None)
+
+    def _isCompatibleMinHash(
+        self, architecture: str, smda_version: Optional[str], stamp: Optional[Dict[str, str]], limits: Tuple[Any, Dict[str, Any]], running: Dict[str, Dict[str, str]]
+    ) -> bool:
+        """Minhashes are compatible when an smda at or above their architecture's threshold hashed
+        them, or one with the running escaper code hash; never under another probe fingerprint (#347)."""
+        running_stamp = running.get(architecture)
+        if stamp and running_stamp:
+            if stamp["probe"] != running_stamp["probe"]:
+                return False
+            if stamp["code"] == running_stamp["code"]:
+                return True
+        threshold, by_architecture = limits
+        return not self._isStaleMinHashVersion(smda_version, by_architecture.get(architecture, threshold))
 
     def getSamplesWithPendingMinHashes(self, threshold_version: str) -> List[int]:
-        threshold, by_architecture = self._parseThresholds(threshold_version)
+        limits = self._parseThresholds(threshold_version)
+        running = self._runningEscaperStamps()
         return sorted(
             sample_id
             for sample_id, (smda_version, shingler_revision) in self._minhash_pending.items()
             if sample_id in self._samples
-            and not self._isStaleMinHashVersion(smda_version, by_architecture.get(self._samples[sample_id].architecture, threshold))
+            and self._isCompatibleMinHash(self._samples[sample_id].architecture, smda_version, self._minhash_pending_escapers.get(sample_id), limits, running)
             and shingler_revision == MINHASH_SHINGLER_REVISION
         )
 
@@ -565,14 +597,50 @@ class MemoryStorage(StorageInterface):
             )
         }
 
+    def _staleMinHashReasons(self, threshold_version: str) -> Iterator[Tuple[int, str, str]]:
+        """Each stale sample, its architecture, and the first reason getStaleMinHashReasonsByArchitecture names for it."""
+        limits = self._parseThresholds(threshold_version)
+        running = self._runningEscaperStamps()
+        for sample_id, sample_entry in self._samples.items():
+            architecture = sample_entry.architecture
+            smda_version = self._minhash_versions.get(sample_id)
+            stamp = self._minhash_escapers.get(sample_id)
+            if smda_version is None:
+                yield sample_id, architecture, "not_hashed"
+            elif not self._isCompatibleMinHash(architecture, smda_version, stamp, limits, running):
+                probe_changed = stamp and architecture in running and stamp["probe"] != running[architecture]["probe"]
+                yield sample_id, architecture, "escaper_changed" if probe_changed else "older_smda"
+            elif self._isStaleShinglerRevision(architecture, self._minhash_shingler_revisions.get(sample_id)):
+                yield sample_id, architecture, "shingler_revision"
+
     def getSamplesWithStaleMinHashes(self, threshold_version: str) -> List[int]:
-        threshold, by_architecture = self._parseThresholds(threshold_version)
-        return sorted(
-            sample_id
-            for sample_id, sample_entry in self._samples.items()
-            if self._isStaleMinHashVersion(self._minhash_versions.get(sample_id), by_architecture.get(sample_entry.architecture, threshold))
-            or self._isStaleShinglerRevision(sample_entry.architecture, self._minhash_shingler_revisions.get(sample_id))
-        )
+        return sorted(sample_id for sample_id, _architecture, _reason in self._staleMinHashReasons(threshold_version))
+
+    def getStaleMinHashReasonsByArchitecture(self, threshold_version: str) -> Dict[str, Dict[str, int]]:
+        reasons: Dict[str, Dict[str, int]] = defaultdict(lambda: defaultdict(int))
+        for _sample_id, architecture, reason in self._staleMinHashReasons(threshold_version):
+            reasons[architecture][reason] += 1
+        return {architecture: dict(counts) for architecture, counts in reasons.items()}
+
+    def stampMinHashEscapers(self) -> int:
+        running_version = SmdaConfig().VERSION
+        running = self._runningEscaperStamps()
+        num_stamped = 0
+        for sample_id, sample_entry in self._samples.items():
+            architecture = sample_entry.architecture
+            if architecture not in running:
+                continue
+            if (
+                sample_id not in self._minhash_escapers
+                and self._minhash_versions.get(sample_id) == running_version
+                and not self._isStaleShinglerRevision(architecture, self._minhash_shingler_revisions.get(sample_id))
+            ):
+                self._minhash_escapers[sample_id] = running[architecture]
+                num_stamped += 1
+            if sample_id not in self._minhash_pending_escapers and self._minhash_pending.get(sample_id) == (running_version, MINHASH_SHINGLER_REVISION):
+                self._minhash_pending_escapers[sample_id] = running[architecture]
+                num_stamped += 1
+        return num_stamped
 
     def deleteFamily(self, family_id: int, keep_samples: bool = False) -> bool:
         if family_id not in self._families:
@@ -661,6 +729,7 @@ class MemoryStorage(StorageInterface):
                 # the functions stored, as deleteSample counts them: the report's statistics are its own claim
                 self._updateFamilyStats(family_id, +1, len(function_ids), int(sample_entry.is_library))
                 self._minhash_pending[sample_entry.sample_id] = (SmdaConfig().VERSION, MINHASH_SHINGLER_REVISION)
+                self._setEscaperStamp(self._minhash_pending_escapers, sample_entry.sample_id, self._escaperStamps(SmdaConfig().VERSION).get(sample_entry.architecture))
             else:
                 LOGGER.warning("Sample %s already existed, skipping.", smda_report.sha256)
         return sample_entry
